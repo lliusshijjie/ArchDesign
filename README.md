@@ -28,7 +28,7 @@ Step 1 是面向已有工程经验开发者的**隔日训练计划**。每两天
 - **结构**：4 个阶段 ×（14 个核心单元 + 1 个阶段工作坊）= 60 次。
 - **核心**：48 个主题深挖 + 8 次周复盘；另加 4 个阶段工作坊。
 - **节奏**：每两天 **19:00（Asia/Shanghai）** 推进下一次；留出一天消化、补代码和读源码。
-- **当前进度**：Day 01–20 与 **工作坊 A（存储引擎压测与崩溃恢复）** 已交付。下一课是 **Day 21 · 周复盘：缓存架构的五个坑**（W3 · Redis 专题内，[primer](step1/week-03-redis/00-primer.md) 已就绪）。下一次为 **2026-11-30 19:00**，之后保持每 48 小时。
+- **当前进度**：Day 01–21 与 **工作坊 A（存储引擎压测与崩溃恢复）** 已交付。下一课是 **Day 22 · Kafka 日志：分段、索引与零拷贝**（W4 · 消息队列的第一课；进入新 week 前先读/补 `step1/week-04-messaging/00-primer.md`）。下一次为 **2026-12-02 19:00**，之后保持每 48 小时。
 - **每次投入**：建议 90–120 分钟。
   - 45 分钟：读文章、画数据流；
   - 30 分钟：读指定源码/文档并做笔记；
@@ -198,7 +198,7 @@ Primer 不讲源码，先用生活类比、术语翻译和概念图建立画面�
 
 ## 5. 当前进度
 
-**总进度：21 / 60（核心 20/56，工作坊 1/4）**
+**总进度：22 / 60（核心 21/56，工作坊 1/4）**
 
 - [x] **Day 01 · 线程池：把并发关进笼子** — [文章](step1/week-01-foundations/day-001-thread-pool/README.md) · [代码](step1/week-01-foundations/day-001-thread-pool/code/)
 - [x] **Day 02 · Redis 事件循环** — [文章](step1/week-01-foundations/day-002-redis-event-loop/README.md) · [代码](step1/week-01-foundations/day-002-redis-event-loop/code/)
@@ -221,7 +221,8 @@ Primer 不讲源码，先用生活类比、术语翻译和概念图建立画面�
 - [x] **Day 18 · 主从复制：PSYNC、backlog 与断点续传** — [文章](step1/week-03-redis/day-018-replication/README.md) · [代码](step1/week-03-redis/day-018-replication/code/)（C++20 构建与 14/14 CTest 通过；10 万条 SET offset=4.58MB，backlog 1MB，部分续传 457KB）
 - [x] **Day 19 · Redis Cluster：槽、重定向与去中心化故障转移** — [文章](step1/week-03-redis/day-019-cluster/README.md) · [代码](step1/week-03-redis/day-019-cluster/code/)（C++20 构建与 14/14 CTest 通过；100 万 key 槽计算 53ms，三主分布约 33.3 万，10 万 GET 20ms）
 - [x] **Day 20 · Streams：消费者组与 PEL** — [文章](step1/week-03-redis/day-020-streams/README.md) · [代码](step1/week-03-redis/day-020-streams/code/)（C++20 构建与 14/14 CTest 通过；10 万 XADD 18.5ms，PEL 10 万，XAUTOCLAIM 54ms）
-- [ ] **Day 21 · 周复盘：缓存架构的五个坑** — 下一次（2026-11-30 19:00）
+- [x] **Day 21 · 周复盘：缓存架构的五个坑** — [文章](step1/week-03-redis/day-021-cache-pitfalls/README.md) · [代码](step1/week-03-redis/day-021-cache-pitfalls/code/)（C++20 构建与 14/14 CTest 通过；100 万命中约 18ms，8 并发只回源 1 次，10 万穿透查询 0 次 DB）
+- [ ] **Day 22 · Kafka 日志：分段、索引与零拷贝** — 下一次（2026-12-02 19:00）
 - [ ] 工作坊 B–D
 
 完整 60 次课见 [ROADMAP.md](ROADMAP.md)。
