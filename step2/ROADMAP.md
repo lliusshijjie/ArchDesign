@@ -21,7 +21,7 @@
 | 01 | [精确 Top-K 与 Recall@K](week-01-qdrant/day-001-exact-top-k/README.md) | `exact-top-k` | 对照全排序和有界堆，测候选漏失与过滤顺序对召回率的影响 | ✅ |
 | 02 | [HNSW 的层级和图搜索](week-01-qdrant/day-002-hnsw-graph-search/README.md) | `hnsw-graph-search` | 对照上层定位、底层绕路和删边断连，验证队列与评分次数 | ✅ |
 | 03 | [HNSW 参数与查询预算](week-01-qdrant/day-003-hnsw-search-budget/README.md) | `hnsw-search-budget` | 固定图扫描七档 `hnsw_ef`，对照分组召回、平均与 p95 评分次数 | ✅ |
-| 04 | Payload 过滤与搜索策略 | `payload-filtering` | 改变过滤选择性，对照先筛后扫和图搜索的候选范围 | — |
+| 04 | [Payload 过滤与搜索策略](week-01-qdrant/day-004-payload-filtering/README.md) | `payload-filtering` | 对照基数区间选路、Top-K 截断漏失和过滤后图的连通性 | ✅ |
 | 05 | 量化与重排 | `quantization-rescore` | 对照量化前后排序，衡量重排能找回多少近邻 | — |
 | 06 | Segment 与索引生命周期 | `segment-lifecycle` | 对照追加、删除、重建期间读者所见的数据 | — |
 | 07 | **周复盘**：可测量的向量搜索 | `vector-search-lab` | 组合精确基线、图索引和过滤，注入过滤过窄与搜索预算不足 | — |
