@@ -4,6 +4,8 @@ delivered_on: "2026-12-02"
 title: "Segment 与索引生命周期"
 tool: "Qdrant v1.15.0"
 source:
+  - "lib/collection/src/update_handler.rs: update_worker_fn, launch_optimization"
+  - "lib/collection/src/collection_manager/optimizers/merge_optimizer.rs: MergeOptimizer::check_condition"
   - "lib/collection/src/collection_manager/optimizers/segment_optimizer.rs: optimize, build_new_segment, optimize_segment_propagate_changes"
   - "lib/collection/src/collection_manager/holders/proxy_segment.rs: move_if_exists, search_batch, delete_point"
   - "lib/collection/src/collection_manager/holders/segment_holder.rs: swap_new, LockedSegment::drop_data"
@@ -69,6 +71,19 @@ Qdrant 的 collection 可以分成多个 shard，每个 shard 又包含若干 se
 
 同一次重建可能同时占用旧段、写段、待发布段和构建中的临时数据。优化器在开始前先检查磁盘空间，在复制与建索引阶段使用不同的资源额度。运行代价既取决于向量大小，也取决于重建期间积累了多少写入与删除。[检查磁盘空间](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/collection_manager/optimizers/segment_optimizer.rs#L102) · [复制与索引资源](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/collection_manager/optimizers/segment_optimizer.rs#L517)
 
+### 1.3 先确定要读哪个模块
+
+接到一张「优化后查询到了旧版本」的工单时，先找到段的读写与调度代码所在的 `lib/collection`。它接收上层 collection 与 shard 路由的操作，调用 `lib/segment` 提供的存储和索引。 [Qdrant 仓库导图](../00-primer.md#3-从请求入口找到本周在读的代码)
+
+| 从这里进 | 追的对象 | 负责的决策 |
+|---|---|---|
+| `lib/collection/src/update_handler.rs` | `UpdateHandler`、`OptimizerSignal` | 哪次写入唤醒后台任务，何时有资源启动重建。 [写入处理](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/update_handler.rs#L691) · [调度入口](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/update_handler.rs#L270) |
+| `collection_manager/optimizers/` | `MergeOptimizer`、`SegmentOptimizer`、`SegmentBuilder` | 哪些段要重建，怎样复制、建索引和补齐变化。 [段选择](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/collection_manager/optimizers/merge_optimizer.rs#L96) · [建段](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/collection_manager/optimizers/segment_optimizer.rs#L413) |
+| `collection_manager/holders/` | `SegmentHolder`、`LockedSegment`、`ProxySegment` | 当前请求能看到哪些段，原段与写段的引用在哪里，何时可以替换和回收。 [段集合与引用](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/collection_manager/holders/segment_holder.rs#L46) · [代理持有的数据](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/collection_manager/holders/proxy_segment.rs#L43) |
+| `collection_manager/segments_searcher.rs` | `SegmentsSearcher`、`BatchResultAggregator` | 查询如何拿到各段的候选，怎样判断返回候选里的版本新旧。 [段内读入口](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/collection_manager/segments_searcher.rs#L636) · [合并版本](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/collection_manager/search_result_aggregator.rs#L60) |
+
+读这条路径时要分开记两个标识。点 ID 和操作版本决定某条记录是否该可见。holder 中的 `SegmentId` 用来查找已经注册的段，`swap_new` 会给新条目分配新 ID。定位一个返回错误的点，要能同时回答它来自哪个段、记录自己的版本是多少。[段 ID 的替换](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/collection_manager/holders/segment_holder.rs#L287)
+
 ## 2. 重建与读路由
 
 ```mermaid
@@ -91,9 +106,38 @@ flowchart TD
 
 这里的关键约束有两个。版本更新或删除一旦生效，后续查询就应按该状态处理旧副本。没有新写入的发布切换本身也应保持已有结果。实验采用固定读取视图查看这两条性质。
 
+### 2.1 顺着一次晚到删除读三条路径
+
+下面只放大删除发生在第一轮变更处理以后、最终发布以前的窗口。重点读写线程往哪里记状态，查询拿哪个对象读，优化任务在什么时候锁住 holder。
+
+```mermaid
+sequenceDiagram
+    participant O as 后台优化任务
+    participant H as SegmentHolder
+    participant W as 前台写入
+    participant P as ProxySegment
+    participant R as 段内查询
+    O->>H: 注册代理
+    O->>O: 构建新段，先处理已知变更
+    W->>P: 按操作版本删除点 2
+    P->>P: 更新原段屏蔽状态并处理写段
+    R->>H: 读取当前段集合
+    H-->>R: 持有代理引用
+    R->>P: 搜索原段和写段
+    P-->>R: 点 2 已被屏蔽
+    O->>H: 取得写锁
+    O->>O: 将点 2 的删除补到候选新段
+    O->>H: 换入新段与需要保留的写段
+    O->>O: 解锁后等待旧引用并回收
+```
+
 ## 3. Qdrant v1.15.0 源码关键路径
 
 选中两个原始段，追 `SegmentOptimizer::optimize`。关注长时间复制时，哪个对象持有旧数据，哪个对象接收变化，以及谁负责最后的发布。
+
+### 3.0 从一次写操作追到后台优化任务
+
+`update_worker_fn` 收到更新后调用 `CollectionUpdater::update`。成功时发送携带操作序号的 `OptimizerSignal::Operation`。运行优化的另一端在 `optimization_worker_fn`，由 `launch_optimization` 调用各 optimizer 的 `check_condition`。以 `MergeOptimizer` 为例，它检查哪些是原段、哪些已被排除，以及段数是否需要合并。选出候选后，调度仍要取得 I/O 资源额度，并把执行状态记入 tracker。「写入已执行」「任务已启动」「新段已发布」因此有各自的检查位置。[更新到信号](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/update_handler.rs#L691) · [优化 worker](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/update_handler.rs#L556) · [选段和额度](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/update_handler.rs#L270) · [合并条件](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/collection_manager/optimizers/merge_optimizer.rs#L96)
 
 ### 3.1 注册代理，给写入留出位置
 
@@ -115,6 +159,18 @@ flowchart TD
 
 `SegmentsSearcher` 拿到各段返回的候选后，先叫 `update_point_versions` 收集已返回候选中每个 ID 的最高版本。`update_batch_results` 再过滤旧版候选，交给结果队列。代理在搜索阶段负责压住旧副本与删除记录。聚合器只能比较收到的候选，遗漏的 ID 和已经被屏蔽的删除记录要在更早的阶段处理。实验用全量读取版本再排序，提供一个能手工核对的参考。[段结果聚合入口](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/collection_manager/segments_searcher.rs#L87) · [版本过滤](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/collection_manager/search_result_aggregator.rs#L60)
 
+### 3.6 用上游测试逆向理解模块契约
+
+在 Qdrant v1.15.0 的源码根目录，用符号定位入口，再从现有测试回到实现。
+
+```text
+rg -n 'fn (update_worker_fn|optimization_worker_fn|launch_optimization)' lib/collection/src/update_handler.rs
+rg -n 'fn (optimize_segment_propagate_changes|swap_new|drop_data)' lib/collection/src/collection_manager
+rg -n 'fn (test_writing|test_search_batch_equivalence_single)\(' lib/collection/src/collection_manager/holders/proxy_segment.rs
+```
+
+先读 `test_writing` 的 fixture，标出原段、写段和两个更新过的 ID。它依次执行版本 100、101 的 upsert 和版本 102 的删除，查出的结果必须含 ID 4、6，排除 ID 1，且每个 ID 只出现一次。再读 `test_search_batch_equivalence_single`，找出同一条查询为什么同时经过 `search` 和 `search_batch`，以及等价断言在哪。两条测试都可用于理解代理的搜索契约。要验证最终切换前的晚到删除，还应控制优化任务的发布时点，并检查切换后的新段。[写入后查询测试](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/collection_manager/holders/proxy_segment.rs#L1482) · [两种搜索入口的等价测试](https://github.com/qdrant/qdrant/blob/v1.15.0/lib/collection/src/collection_manager/holders/proxy_segment.rs#L1546)
+
 ## 4. 可迁移的设计技巧
 
 | 做法 | 收益 | 成本和适用边界 |
@@ -132,6 +188,19 @@ flowchart TD
 **用更高相似度决定保留哪个版本。** ID 1 的旧向量距离 0，新向量距离 8，另一个点距离 2。如果先选最佳分数再按 ID 去重，马上就会把过期的 ID 1 排到第一。用相同 ID 的操作版本解决资格，再在可见点中比较距离。
 
 **把取消当成回滚前台操作。** 取消时可以丢弃尚未发布的构建结果。前台已经生效的插入与删除仍要通过读路径保持。下方实验直接注入取消，再验证重试发布与取消后的结果一致。实验使用内存快照按步骤推进，持久化和崩溃恢复需要独立的 WAL 与存储验证。
+
+### 5.1 用现象决定第一个断点
+
+限定在同一个本地 shard，先带上异常 point ID、操作序号和查询时点。用这些信息定位优先查看的状态。
+
+| 现场现象 | 第一个排查点 | 期望看到的证据 |
+|---|---|---|
+| 写入了很多新点，迟迟看不到重建任务 | `launch_optimization` 中的 `check_condition` 与资源获取 | 段 ID 是否进入候选，是否拿到额度，tracker 是否已登记任务 |
+| 代理阶段查到了已更新记录的旧向量 | `ProxySegment::move_if_exists` 与 `search_batch` | 写段上的新版本、原段上的屏蔽标记，及两部分各自返回的候选 |
+| 删除在重建期间生效，刚切换就重新可见 | `optimize_segment_propagate_changes` 的末轮删除与 `swap_new` | 该 ID 的操作序号是否进入末轮差量，新段何时加入 holder |
+| 新请求已经查询新段，磁盘上的旧段仍存在 | `LockedSegment::drop_data` | 是否仍有旧段引用、回收是否超时或失败 |
+
+以第三行为变更评审练习。假设提交想减少锁内耗时，将末轮删除移到加锁之前。先在时序图上标出新出现的写入窗口，确定一个能触发它的同步点，再选择断言。最小测试应保留已有的代理读验证，并在第一次处理完成后注入删除，在新段发布后查同一个 ID。对照上游的代理单测和本课 C++ 参考试验，说明两者各验证了调用链的哪个边界。
 
 ## 6. C++20 实验
 
