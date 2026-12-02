@@ -354,8 +354,9 @@ delete("k") -> internal record (k, seq, DELETION)
 
 完整代码在 [`code/`](code/)：
 
-- [`mini_lsm.hpp`](code/mini_lsm.hpp)：WAL + MemTable + SST + 全量 compaction；
-- [`main.cpp`](code/main.cpp)：4 个行为测试；
+- [`mini_lsm.hpp`](code/src/mini_lsm.hpp) 声明接口，[核心实现](code/src/mini_lsm.cpp) 组织读写与 MemTable flush。
+- [`lsm_wal.cpp`](code/src/lsm_wal.cpp) 负责 WAL 与启动恢复，[`lsm_sstable.cpp`](code/src/lsm_sstable.cpp) 负责 SST 读写和全量合并。
+- [`main.cpp`](code/main.cpp) 运行 [`tests/`](code/tests/) 下的 4 个行为测试。
 - [`CMakeLists.txt`](code/CMakeLists.txt)：构建配置。
 
 ### 6.1 结构

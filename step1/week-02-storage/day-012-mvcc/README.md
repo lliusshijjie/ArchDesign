@@ -407,8 +407,9 @@ InnoDB 里：
 
 完整代码在 [`code/`](code/)：
 
-- [`mvcc_store.hpp`](code/mvcc_store.hpp)：版本链 + 快照 + 可见性 + purge；
-- [`main.cpp`](code/main.cpp)：6 个行为测试；
+- [`mvcc_store.hpp`](code/src/mvcc_store.hpp) 声明存储接口。实现按 [事务与快照](code/src/mvcc_transactions.cpp)、[版本链与可见性](code/src/mvcc_versions.cpp) 和 [purge](code/src/mvcc_purge.cpp) 拆分。
+- [`main.cpp`](code/main.cpp) 运行 [`tests/`](code/tests/) 下的 6 个行为测试。
+- [`exception_safety_test.cpp`](code/tests/exception_safety_test.cpp) 单独运行 10 个异常安全检查，包含真实分配失败注入。
 - [`CMakeLists.txt`](code/CMakeLists.txt)：构建配置。
 
 > 建议先读本文第 0–4 节，再看代码；不要一上来抠 `visible()`。
@@ -439,45 +440,60 @@ std::map<std::string, std::vector<Version>> data_;
 
 ```cpp
 TxId begin() {
-    const TxId id = next_txid_++;
+    if (next_txid_ == 0) {
+        throw std::overflow_error("transaction ids exhausted");
+    }
+    const TxId id = next_txid_;
     Snapshot snapshot;
     snapshot.xmax = id;
     snapshot.active = active_;
 
-    transactions_.emplace(
+    const auto [it, inserted] = transactions_.emplace(
         id, Transaction{id, std::move(snapshot), Status::Active});
-    active_.insert(id);
+    if (!inserted) {
+        throw std::logic_error("duplicate transaction id");
+    }
+    try {
+        if (!active_.insert(id).second) {
+            throw std::logic_error("transaction is already active");
+        }
+    } catch (...) {
+        transactions_.erase(it);
+        throw;
+    }
+    ++next_txid_;
     return id;
 }
 ```
 
 注意顺序：
 
-1. 先分配 id；
+1. 先取得候选 id，暂不递增计数器；
 2. 快照的 `xmax = id`；
 3. 快照的 `active` 是“加自己之前”的活跃集合；
-4. 最后才把自己加入活跃集合。
+4. 先登记事务，再把自己加入活跃集合；第二步登记失败时撤销第一步，并原样抛出异常；
+5. 两处登记都成功后，才递增 id 并返回。
+
+`snapshot.active` 的复制也可能分配失败；此时尚未改变存储状态。0 是保留编号，事务编号耗尽后拒绝继续创建，避免回绕后复用旧编号。
 
 ### 8.3 put：追加版本 + 标记旧版本
 
 ```cpp
 void put(TxId txid, const std::string& key, std::string value) {
-    auto& versions = data_[key];
-    check_write_conflict(versions, txid, tx);
-
-    if (!versions.empty()) {
-        auto& latest = versions.back();
-        if (latest.xmax == 0 || latest.xmax == txid) {
-            latest.xmax = txid;
-        }
-    }
-    versions.push_back(Version{txid, 0, std::move(value), false});
+    auto& tx = find_active(txid);
+    append_version(tx, key, std::move(value), false);
 }
 ```
 
-- 旧版本 `xmax = 当前事务`；
-- 新版本 `xmin = 当前事务`；
-- 不覆盖旧值。
+`erase()` 复用同一个 `append_version()`，只是追加 tombstone。辅助函数按下面的顺序执行：
+
+1. 查找 key，检查写冲突，计算旧版本是否需要设置 `xmax`；这些检查均在修改前完成。
+2. 已有 key：先追加新版本，成功后再将旧版本的 `xmax` 设置为当前事务。
+3. 新 key：先在局部 vector 中准备完整版本，再将整条链插入 `data_`；分配失败不会留下空 key。
+
+先追加、后标记非常重要。如果先写 `old.xmax = txid`，随后 vector 扩容失败，调用者再提交事务，就可能把原来的值隐藏掉，却没有新值可以读取。
+
+`push_back()` 可能让 vector 扩容，原来的 `latest` 引用会失效。因此实现保存旧版本下标，追加成功后重新定位。`Version` 的移动构造和移动赋值通过 `static_assert` 限定为不抛异常。
 
 ### 8.4 get：从新到旧找可见版本
 
@@ -536,9 +552,11 @@ void abort(TxId txid) {
 ```cpp
 std::size_t purge() {
     if (!active_.empty()) return 0;  // 保守：有快照就不清理
+    // 先检查所有版本引用的创建事务，发现错误时尚未改动版本链；
     // 移除 aborted 版本；
     // 每个 key 只保留最新已提交版本；
     // 如果最新是 tombstone，整个 key 可以删。
+    // 返回本次实际移除的全部版本数，包含 aborted 版本。
 }
 ```
 
@@ -549,7 +567,40 @@ horizon = 所有活跃事务快照中最早还需要的位置
 只清理 horizon 之前的旧版本
 ```
 
-### 8.8 测试
+### 8.8 异常处理与状态保证
+
+“可能抛异常的函数”不要求每一层都捕获。内部能恢复的部分先恢复，再将原异常交给调用者；只读操作则可以直接向外传播。
+
+| 接口 | 异常发生时的处理 |
+|---|---|
+| `begin()` | 快照复制失败时不登记；两张表登记到一半失败时撤销已登记部分；失败不消耗事务编号 |
+| `put()` / `erase()` | 校验或分配失败时，不改变原有版本、旧版本 `xmax` 或 key 数量 |
+| `get()` | 非法事务、无效事务引用、返回字符串复制失败都向外传播；存储和读事务保持原状 |
+| `commit()` / `abort()` | 在状态切换前检查事务是否 Active；非法调用不改变状态 |
+| `purge()` | 先检查状态引用，再进行不分配内存的版本搬移和删除，避免检查异常打断半完成的搬移 |
+
+一次调用失败，不等于整个业务事务自动回滚。该事务此前已经成功的写入仍然保留；调用者可以决定重试本次操作、继续事务，或显式 `abort()`。
+
+调用层的一个典型写法是：
+
+```cpp
+const auto tx = store.begin(); // 若这里失败，尚无需要结束的事务。
+try {
+    store.put(tx, "balance", "100");
+    const auto value = store.get(tx, "balance");
+    // 使用 value 完成本次业务。
+    store.commit(tx);
+} catch (...) {
+    store.abort(tx); // 本作用域独占 tx，commit 成功后不会再抛异常。
+    throw;           // 清理后将原异常交给更外层处理。
+}
+```
+
+这个例子要求只有当前作用域能提交或中止 `tx`；已经结束的事务不能再次 `abort()`。异常处理不保证回滚文件、网络或其他业务副作用。
+
+`MVCCWriteConflict` 表示并发事务冲突，`std::logic_error` 表示非法生命周期调用或无效状态引用，`std::bad_alloc` 表示分配失败。`get()` 返回 `nullopt` 仅表示当前快照下没有可见值，不能用来吞掉这些错误。
+
+### 8.9 测试
 
 ```bash
 cmake -S . -B build -G Ninja
@@ -557,6 +608,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 # 或
 ./build/mvcc_demo
+./build/mvcc_exception_safety
 ```
 
 Windows（PowerShell）：
@@ -565,6 +617,7 @@ Windows（PowerShell）：
 cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++
 cmake --build build
 .\build\mvcc_demo.exe
+.\build\mvcc_exception_safety.exe
 ```
 
 实测输出：
@@ -580,9 +633,28 @@ cmake --build build
 All 6 tests passed.
 ```
 
-> 验证环境：Windows 11 + MinGW-w64 g++ 15.2 + CMake 4.2 + Ninja；`-std=c++20 -Wall -Wextra -Wpedantic -Werror` 编译通过，重复运行 20 次无失败。
+新增异常测试在独立可执行文件中替换普通对齐的 `new/delete`，让目标操作的第 0、1、2……次分配依次失败，直到该操作成功。故障窗口外的准备、断言和输出不受影响；正式 `mvcc_demo` 不链接分配器替换代码。
 
-### 8.9 生产化缺口
+检查覆盖事务登记回退、失败后编号保持、更新/删除不丢旧值、新 key 不残留空条目、读失败后可重试、非法事务、冲突后状态，以及 purge 的移除计数。每个失败写入还会检查：即使调用者继续提交，也不能把失败写入变成隐性删除。
+
+```text
+[  OK  ] begin_registration_rollback
+[  OK  ] failed_begin_preserves_id
+[  OK  ] failed_update_keeps_old_value
+[  OK  ] failed_delete_keeps_old_value
+[  OK  ] failed_insert_leaves_no_key
+[  OK  ] failed_new_delete_leaves_no_key
+[  OK  ] failed_get_preserves_transaction
+[  OK  ] inactive_transaction_errors
+[  OK  ] conflict_preserves_state
+[  OK  ] purge_counts_all_removed_versions
+
+All 10 exception-safety tests passed.
+```
+
+> 2026-11-13 本次验证：Windows x64，`C:/msys64/mingw64/bin/g++.exe` 15.1.0，CMake 4.1.0-rc3 + Ninja，Debug、C++20、`-Wall -Wextra -Wpedantic -Werror`。修复前原有行为测试通过，新增检查中 7 项失败；修复后原有 6 项、新增 10 项均通过，CTest 2/2。该结果支持本次单线程异常路径，不代表崩溃恢复、多线程安全或所有资源耗尽情形均已验证。
+
+### 8.10 生产化缺口
 
 - 没有 WAL/redo/undo 的物理恢复；
 - 没有真正的回滚链，只靠状态判断；

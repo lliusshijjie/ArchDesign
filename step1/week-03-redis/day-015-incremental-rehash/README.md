@@ -744,15 +744,21 @@ else
 
 ## 6. 最小实现（C++20）
 
-> 代码在 [`code/`](code/)，约 1160 行（含注释）。目标不是复刻 Redis，而是把“双表 + 游标 + 整桶搬迁 + 暂停 + 反序游标”做对，然后用 11 个测试把不变量钉住。
+> 代码在 [`code/`](code/)。目标不是复刻 Redis，而是把“双表 + 游标 + 整桶搬迁 + 暂停 + 反序游标”做对，然后用 11 个测试把不变量钉住。
 
 ### 6.1 文件与结构
 
-| 文件 | 内容 | 行数 |
-|---|---|---|
-| [`incremental_dict.hpp`](code/incremental_dict.hpp) | 双表字典、`rehash_buckets`、`scan`、统计 | 583 |
-| [`main.cpp`](code/main.cpp) | 11 个行为测试 + `--trace` + `--bench` | 537 |
-| [`CMakeLists.txt`](code/CMakeLists.txt) | C++20、Release 默认、每个用例一个 CTest | 41 |
+| 文件 | 内容 |
+|---|---|
+| [`src/incremental_dict.hpp`](code/src/incremental_dict.hpp) | 字典接口、双表状态和统计类型 |
+| [`src/incremental_dict.cpp`](code/src/incremental_dict.cpp) | 哈希、桶定位、查找、插入和删除 |
+| [`src/dict_rehash.cpp`](code/src/dict_rehash.cpp) | 扩缩容、逐桶迁移和时间预算 |
+| [`src/dict_scan.cpp`](code/src/dict_scan.cpp) | SCAN、反序游标和迁移暂停 |
+| [`src/dict_inspect.cpp`](code/src/dict_inspect.cpp) | 统计、最长链与桶内容 |
+| [`tests/`](code/tests/) | 11 个行为测试，按字典语义、迁移、SCAN 和模型对拍组织 |
+| [`main.cpp`](code/main.cpp) | 命令行入口和测试调度 |
+| [`demo.cpp`](code/demo.cpp) · [`bench.cpp`](code/bench.cpp) | `--trace` 逐桶演示与 `--bench` 停顿对照 |
+| [`CMakeLists.txt`](code/CMakeLists.txt) | C++20，默认 Release，逐用例注册 CTest |
 
 和 Redis 的差异（有意为之）：
 
@@ -1112,8 +1118,8 @@ Total Test time (real) =   0.25 sec
           遍历语义变复杂（可能重复、不保证看到新增）。
 不适用场景：小结构、内存极紧、需要确定性快照、
           迁移状态本身必须持久化的场景。
-一个最小例子：code/incremental_dict.hpp 的 rehash_buckets()
-              与 code/main.cpp 的 growth / no_stall / shrink 测试。
+一个最小例子：code/src/dict_rehash.cpp 的 rehash_buckets()
+              与 code/tests/tests_rehash.cpp 的 growth / no_stall / shrink 测试。
 ```
 
 ---
@@ -1138,7 +1144,7 @@ Total Test time (real) =   0.25 sec
 - SipHash 论文与参考实现：<https://131002.net/siphash/>（访问日期 2026-11-18）
 - Go `runtime/map.go`（增量扩容的另一个实现）：<https://github.com/golang/go/blob/master/src/runtime/map.go>（访问日期 2026-11-18）
 - OpenJDK `ConcurrentHashMap`（协作式迁移）：<https://github.com/openjdk/jdk/blob/master/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java>（访问日期 2026-11-18）
-- 本课代码：[`code/incremental_dict.hpp`](code/incremental_dict.hpp) · [`code/main.cpp`](code/main.cpp) · [`code/CMakeLists.txt`](code/CMakeLists.txt)
+- 本课代码：[字典接口](code/src/incremental_dict.hpp) · [迁移实现](code/src/dict_rehash.cpp) · [`code/main.cpp`](code/main.cpp) · [`code/CMakeLists.txt`](code/CMakeLists.txt)
 
 > 上一课：[Day 14 · 周复盘：Mini KV Engine](../../week-02-storage/day-014-mini-kv/README.md)
 > 下一课：Day 16 · 过期删除与内存淘汰（待生成）

@@ -230,12 +230,22 @@ Day 14 的 Mini KV 已经讲过这个坑；这次工作坊用 `D01` / `D02` 两�
 
 ```text
 code/
-├── CMakeLists.txt     构建 + CTest
-├── codec.hpp          CRC32、小端整数读写
-├── crash.hpp          14 个命名点位 + CrashSignal + CrashInjection
-├── disk.hpp/.cpp      FaultDisk：durable/logical 双游标、原子替换、断电截断
-├── engine.hpp/.cpp    被测系统：WAL + MemTable + SST + MANIFEST + 全量 compaction
-└── harness.cpp        43 个场景 + 不变量检查 + 3 组基准
+├── CMakeLists.txt         构建 + CTest
+├── main.cpp               运行场景、基准并汇总结果
+├── bench.cpp              写放大、延迟和恢复时间基准
+├── src/
+│   ├── codec.hpp          CRC32、小端整数读写
+│   ├── crash.hpp          命名崩溃点、CrashSignal 和 CrashInjection
+│   ├── disk.hpp/.cpp      FaultDisk：durable/logical 双游标、原子替换、断电截断
+│   ├── engine.hpp/.cpp    引擎接口、读路径和状态统计
+│   ├── engine_format.cpp  WAL、SST 和 MANIFEST 编码
+│   ├── engine_recovery.cpp  启动恢复和 WAL 重放
+│   └── engine_write.cpp   写入、flush 和 compaction
+└── tests/
+    ├── recovery_scenarios.hpp/.cpp  43 个实验场景
+    ├── recovery_checks.cpp          故障注入和不变量检查
+    ├── recovery_report.cpp          场景结果输出
+    └── test_support.hpp/.cpp        临时目录、负载和计时
 ```
 
 约 1850 行。代码刻意保持单线程、无锁、全量 compaction——**这一课的主角是顺序，不是并发**。
@@ -269,7 +279,7 @@ I5 是最容易被忽略的一条：很多“恢复成功”的引擎，其实�
 ## 5. 注入计划
 
 ```text
-工具：      code/harness.cpp（C++20，无外部依赖，单进程）
+工具：      code/main.cpp、code/tests/ 和 code/bench.cpp（C++20，无外部依赖，单进程）
 命令：      cmake -S . -B build -G Ninja && cmake --build build
             ./build/workshop_a_harness          # Windows: .\build\workshop_a_harness.exe
 点位：      14 个（WAL 4 / flush 6 / compaction 4）

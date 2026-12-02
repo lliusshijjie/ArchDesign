@@ -536,8 +536,8 @@ InnoDB    ：doublewrite buffer
 
 完整代码在 [`code/`](code/)：
 
-- [`aries.hpp`](code/aries.hpp)：日志、缓冲池、三个恢复阶段、CLR、模糊检查点；约 630 行（含注释）。
-- [`main.cpp`](code/main.cpp)：9 个行为测试 + 一个 `--trace` 演示模式。
+- [`aries.hpp`](code/src/aries.hpp) 声明接口，实现分为 [事务与检查点](code/src/aries.cpp)、[缓冲池](code/src/aries_buffer.cpp)、[日志](code/src/aries_log.cpp) 和 [三阶段恢复](code/src/aries_recovery.cpp)。
+- [`main.cpp`](code/main.cpp) 运行 [`tests/`](code/tests/) 下的 9 个行为测试，`--trace` 调用 [`demo.cpp`](code/demo.cpp)。
 - [`CMakeLists.txt`](code/CMakeLists.txt)：构建与 CTest 配置。
 
 > 建议先读本文第 0–5 节，再读代码。代码里的注释是"为什么"，不是"是什么"。

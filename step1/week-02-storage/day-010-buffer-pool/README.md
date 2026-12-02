@@ -370,8 +370,9 @@ buf_page_get(page_id)
 
 完整代码在 [`code/`](code/)：
 
-- [`buffer_pool.hpp`](code/buffer_pool.hpp)：page table + frame + young/old LRU + pin + flush；
-- [`main.cpp`](code/main.cpp)：5 个行为测试；
+- [`buffer_pool.hpp`](code/src/buffer_pool.hpp) 声明缓冲池接口，[核心实现](code/src/buffer_pool.cpp) 管理页表、pin 和刷页。
+- [`buffer_pool_lru.cpp`](code/src/buffer_pool_lru.cpp) 管理 young/old 队列与驱逐，[`page_store.hpp`](code/src/page_store.hpp) 定义页存储接口和内存实现。
+- [`main.cpp`](code/main.cpp) 运行 [`tests/`](code/tests/) 下的 5 个行为测试。
 - [`CMakeLists.txt`](code/CMakeLists.txt)：构建配置。
 
 ### 6.1 与 InnoDB 的映射

@@ -3,7 +3,7 @@ day: "14"
 title: "周复盘：Mini KV Engine"
 tool: "W2 存储引擎复盘"
 source:
-  - "本课 code/mini_kv.hpp"
+  - "本课 code/src/mini_kv.hpp"
   - "Day 08–13 的 WAL / LSM / Buffer Pool / B+ 树 / MVCC / ARIES"
 patterns:
   - "组件边界"
@@ -172,8 +172,8 @@ if (valid_bytes < file_size) {
 
 完整代码在 [`code/`](code/)：
 
-- [`mini_kv.hpp`](code/mini_kv.hpp)：WAL + MemTable + SST + compaction；
-- [`main.cpp`](code/main.cpp)：6 个集成测试；
+- [`mini_kv.hpp`](code/src/mini_kv.hpp) 声明接口。[核心实现](code/src/mini_kv.cpp) 组合读写与 MemTable flush，[`wal.cpp`](code/src/wal.cpp) 负责日志追加与恢复，[`kv_sstable.cpp`](code/src/kv_sstable.cpp) 负责 SST 与合并。
+- [`main.cpp`](code/main.cpp) 运行 [`tests/`](code/tests/) 下的 6 个集成测试。
 - [`CMakeLists.txt`](code/CMakeLists.txt)：构建配置。
 
 ### 4.1 组件
@@ -492,7 +492,7 @@ W2 的核心单元到此结束。下一次不是 Day 15，而是 **工作坊 A�
 结论先行：在“SST 落盘 → manifest 原子提交 → 最后截断 WAL”的顺序下，
 43 个场景里 36 个严格不变量场景 **0 丢失、0 幽灵键、0 复活**；
 而把“截断 WAL”提前一步（X01）就丢 10/13，manifest 不 fsync（X02）丢 15/19。
-被测系统是本课 Mini KV 的加固版：[`engine.hpp`](../workshop-a-storage-recovery/code/engine.hpp)。
+被测系统是本课 Mini KV 的加固版：[`engine.hpp`](../workshop-a-storage-recovery/code/src/engine.hpp)。
 
 工作坊 A 之后，才进入 **W3 · Redis 专题**。
 
@@ -502,7 +502,7 @@ W2 的核心单元到此结束。下一次不是 Day 15，而是 **工作坊 A�
 
 ## 参考资料
 
-- 本课代码：[`mini_kv.hpp`](code/mini_kv.hpp)
+- 本课代码：[`mini_kv.hpp`](code/src/mini_kv.hpp)
 - Day 08：[LSM-tree](../day-008-lsm-tree/README.md)
 - Day 09：[WAL 与 group commit](../day-009-wal-group-commit/README.md)
 - Day 10：[Buffer Pool](../day-010-buffer-pool/README.md)

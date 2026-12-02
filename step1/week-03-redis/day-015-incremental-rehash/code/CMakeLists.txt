@@ -11,13 +11,34 @@ if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-add_executable(dict_demo main.cpp)
+add_library(day15_dict STATIC
+    src/incremental_dict.cpp
+    src/dict_rehash.cpp
+    src/dict_scan.cpp
+    src/dict_inspect.cpp
+)
+target_include_directories(day15_dict PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
-if (MSVC)
-    target_compile_options(dict_demo PRIVATE /W4 /permissive-)
-else()
-    target_compile_options(dict_demo PRIVATE -Wall -Wextra -Wpedantic)
-endif()
+add_executable(dict_demo
+    main.cpp
+    demo.cpp
+    bench.cpp
+    tests/test_support.cpp
+    tests/test_registry.cpp
+    tests/tests_dict.cpp
+    tests/tests_rehash.cpp
+    tests/tests_scan.cpp
+    tests/tests_model.cpp
+)
+target_link_libraries(dict_demo PRIVATE day15_dict)
+
+foreach(target day15_dict dict_demo)
+    if (MSVC)
+        target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endforeach()
 
 enable_testing()
 

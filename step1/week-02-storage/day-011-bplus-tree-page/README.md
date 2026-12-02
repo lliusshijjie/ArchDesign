@@ -355,8 +355,8 @@ InnoDB 用 mini-transaction（mtr）把一组页修改和 redo 绑定，保证�
 
 完整代码在 [`code/`](code/)：
 
-- [`slotted_page.hpp`](code/slotted_page.hpp)：4 KiB slotted page；
-- [`main.cpp`](code/main.cpp)：5 个行为测试；
+- [`slotted_page.hpp`](code/src/slotted_page.hpp) 声明 4 KiB 页接口，[页操作](code/src/slotted_page.cpp) 负责查找、插删、压缩与分裂，[字节布局](code/src/slotted_page_layout.cpp) 负责页头、槽位和记录的底层读写。
+- [`main.cpp`](code/main.cpp) 运行 [`tests/`](code/tests/) 下的 5 个行为测试。
 - [`CMakeLists.txt`](code/CMakeLists.txt)：构建配置。
 
 ### 7.1 布局映射
