@@ -28,7 +28,7 @@ Step 1 是面向已有工程经验开发者的**隔日训练计划**。每两天
 - **结构**：4 个阶段 ×（14 个核心单元 + 1 个阶段工作坊）= 60 次。
 - **核心**：48 个主题深挖 + 8 次周复盘；另加 4 个阶段工作坊。
 - **节奏**：每两天 **19:00（Asia/Shanghai）** 推进下一次；留出一天消化、补代码和读源码。
-- **当前进度**：Day 01–21 与 **工作坊 A（存储引擎压测与崩溃恢复）** 已交付。下一课是 **Day 22 · Kafka 日志：分段、索引与零拷贝**（W4 · 消息队列的第一课；进入新 week 前先读/补 `step1/week-04-messaging/00-primer.md`）。下一次为 **2026-12-02 19:00**，之后保持每 48 小时。
+- **当前进度**：Day 01–22 与 **工作坊 A（存储引擎压测与崩溃恢复）** 已交付。下一课是 **Day 23 · Kafka Producer：批量、重试与幂等**（W4 · 消息队列，[primer](step1/week-04-messaging/00-primer.md) 已就绪）。下一次为 **2026-12-04 19:00**，之后保持每 48 小时。
 - **每次投入**：建议 90–120 分钟。
   - 45 分钟：读文章、画数据流；
   - 30 分钟：读指定源码/文档并做笔记；
@@ -177,7 +177,7 @@ ArchDesign/
 │   ├── week-03-redis/            # Day 15–21
 │   │   ├── 00-primer.md
 │   │   └── ...
-│   ├── week-04-messaging/        # Day 22–28（00-primer.md 待生成）
+│   ├── week-04-messaging/        # Day 22–28（00-primer.md 已就绪）
 │   ├── week-05-coordination/     # Day 29–35（00-primer.md 待生成）
 │   ├── week-06-runtime/          # Day 36–42（00-primer.md 待生成）
 │   ├── week-07-observability/    # Day 43–49（00-primer.md 待生成）
@@ -198,7 +198,7 @@ Primer 不讲源码，先用生活类比、术语翻译和概念图建立画面�
 
 ## 5. 当前进度
 
-**总进度：22 / 60（核心 21/56，工作坊 1/4）**
+**总进度：23 / 60（核心 22/56，工作坊 1/4）**
 
 - [x] **Day 01 · 线程池：把并发关进笼子** — [文章](step1/week-01-foundations/day-001-thread-pool/README.md) · [代码](step1/week-01-foundations/day-001-thread-pool/code/)
 - [x] **Day 02 · Redis 事件循环** — [文章](step1/week-01-foundations/day-002-redis-event-loop/README.md) · [代码](step1/week-01-foundations/day-002-redis-event-loop/code/)
@@ -222,7 +222,8 @@ Primer 不讲源码，先用生活类比、术语翻译和概念图建立画面�
 - [x] **Day 19 · Redis Cluster：槽、重定向与去中心化故障转移** — [文章](step1/week-03-redis/day-019-cluster/README.md) · [代码](step1/week-03-redis/day-019-cluster/code/)（C++20 构建与 14/14 CTest 通过；100 万 key 槽计算 53ms，三主分布约 33.3 万，10 万 GET 20ms）
 - [x] **Day 20 · Streams：消费者组与 PEL** — [文章](step1/week-03-redis/day-020-streams/README.md) · [代码](step1/week-03-redis/day-020-streams/code/)（C++20 构建与 14/14 CTest 通过；10 万 XADD 18.5ms，PEL 10 万，XAUTOCLAIM 54ms）
 - [x] **Day 21 · 周复盘：缓存架构的五个坑** — [文章](step1/week-03-redis/day-021-cache-pitfalls/README.md) · [代码](step1/week-03-redis/day-021-cache-pitfalls/code/)（C++20 构建与 14/14 CTest 通过；100 万命中约 18ms，8 并发只回源 1 次，10 万穿透查询 0 次 DB）
-- [ ] **Day 22 · Kafka 日志：分段、索引与零拷贝** — 下一次（2026-12-02 19:00）
+- [x] **Day 22 · Kafka 日志：分段、索引与零拷贝** — [文章](step1/week-04-messaging/day-022-kafka-log/README.md) · [代码](step1/week-04-messaging/day-022-kafka-log/code/)（C++20 构建与 14/14 CTest 通过；10 万 append 9.5ms，10 万条读 1.35ms，稀疏索引 100 万 lookup 8.1ms）
+- [ ] **Day 23 · Kafka Producer：批量、重试与幂等** — 下一次（2026-12-04 19:00）
 - [ ] 工作坊 B–D
 
 完整 60 次课见 [ROADMAP.md](ROADMAP.md)。

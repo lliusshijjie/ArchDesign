@@ -1,5 +1,18 @@
 # Week 04 · 消息队列
 
-Day 22–28。内容待生成，路线见 [ROADMAP.md](../../ROADMAP.md)。
+Day 22–28。先读 **[Week 04 入门：消息队列](00-primer.md)**，再进入各天课程。
 
 本组主题：Kafka 日志/Producer/Consumer Group、RocketMQ、Pulsar、投递语义与 Outbox。
+
+## 已完成
+
+- [Day 22 · Kafka 日志：分段、稀疏索引与零拷贝](day-022-kafka-log/README.md)（segment + sparse index + page cache + sendfile；C++20，14 个 CTest 用例）
+
+## 待完成
+
+- Day 23 · Kafka Producer：批量、重试与幂等
+- Day 24 · Kafka Consumer Group：重平衡与位移
+- Day 25 · RocketMQ：CommitLog + ConsumeQueue
+- Day 26 · Pulsar：存算分离与 BookKeeper
+- Day 27 · 可靠投递：至少一次、幂等与 Outbox
+- Day 28 · 周复盘：Mini Broker
