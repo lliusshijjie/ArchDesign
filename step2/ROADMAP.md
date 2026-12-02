@@ -23,7 +23,7 @@
 | 03 | [HNSW 参数与查询预算](week-01-qdrant/day-003-hnsw-search-budget/README.md) | `hnsw-search-budget` | 固定图扫描七档 `hnsw_ef`，对照分组召回、平均与 p95 评分次数 | ✅ |
 | 04 | [Payload 过滤与搜索策略](week-01-qdrant/day-004-payload-filtering/README.md) | `payload-filtering` | 对照基数区间选路、Top-K 截断漏失和过滤后图的连通性 | ✅ |
 | 05 | [量化与重排](week-01-qdrant/day-005-quantization-rescore/README.md) | `quantization-rescore` | 对照候选覆盖、原始重排和校准饱和，量化评分与原始评分分别计数 | ✅ |
-| 06 | Segment 与索引生命周期 | `segment-lifecycle` | 对照追加、删除、重建期间读者所见的数据 | — |
+| 06 | [Segment 与索引生命周期](week-01-qdrant/day-006-segment-lifecycle/README.md) | `segment-lifecycle` | 验证晚到写入和删除、重复版本排名、取消与重试 | ✅ |
 | 07 | **周复盘**：可测量的向量搜索 | `vector-search-lab` | 组合精确基线、图索引和过滤，注入过滤过窄与搜索预算不足 | — |
 
 ## W2 · NGINX
