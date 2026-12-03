@@ -1,9 +1,9 @@
-# Step 2 · 主流中间件源码研读
+# Step 2 · 中间件与网络库源码研读
 
-用七周拆解 Qdrant、NGINX、gRPC、RabbitMQ、Envoy、Apache Flink 和 Fast DDS。目标是练习接手大型开源项目时的工程判断。看到需求或故障，能找到相关模块、追到实际执行路径、判断改动会影响谁，并为改动选一条可验证的路径。
+用八周研读 Qdrant、Muduo、NGINX、gRPC、RabbitMQ、Envoy、Apache Flink 和 Fast DDS。目标是练习接手大型开源项目时的工程判断。看到需求或故障，能找到相关模块、追到实际执行路径、判断改动会影响谁，并为改动选一条可验证的路径。
 
 - **节奏**：每天 19:00（Asia/Shanghai）推进一个单元，每课建议 90–120 分钟。每天从路线图取第一个待交付单元，缺席后按课号继续。
-- **结构**：每周一个项目，前六天各研究一个机制，第七天用综合实验复盘。共 49 个单元，选题顺序见 [路线图](ROADMAP.md)。
+- **结构**：每周一个项目，前六天各研究一个机制，第七天用综合实验复盘。共 56 个单元，选题顺序见 [路线图](ROADMAP.md)。
 - **语言**：上游源码使用项目自身的语言。实验默认 C++20，Rust 适合直接说明机制时可用 Rust。需要 Linux、容器或外部 broker 时，在课文中写清环境和实测范围。
 - **目录**：`week-NN-<project>/00-primer.md` 用于建立直觉。每日交付放在同一周的 `day-NNN-<topic>/README.md` 和 `code/`。课号从 001 单独开始。
 
@@ -28,4 +28,5 @@
 
 - 预习 [Week 01 · Qdrant 导读](week-01-qdrant/00-primer.md)。
 - 阅读 [Day 01 · 精确 Top-K 与 Recall@K](week-01-qdrant/day-001-exact-top-k/README.md)，运行第一个 C++20 实验。
+- 完成 Qdrant 后，读 [Week 02 · Muduo 导读](week-02-muduo/00-primer.md)。先在 Linux 或 WSL2 跑通回显，再沿连接的收发路径读 Reactor 源码。
 - 用 [路线图](ROADMAP.md) 查看下一个单元和交付状态。

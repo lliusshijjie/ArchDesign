@@ -3,7 +3,7 @@
 | 路线 | 学习内容 | 节奏 | 入口 |
 |---|---|---|---|
 | Step 1 | 架构与基础设施的通用机制 | 每两天 19:00 | [路线图](ROADMAP.md) |
-| Step 2 | 按项目拆解七个主流中间件 | 每天 19:00 | [学习说明](step2/README.md) · [路线图](step2/ROADMAP.md) |
+| Step 2 | 研读 8 个中间件与网络库项目 | 每天 19:00 | [学习说明](step2/README.md) · [路线图](step2/ROADMAP.md) |
 
 两个时间均使用 Asia/Shanghai。课号和进度按各自的路线图记录。
 
@@ -182,10 +182,11 @@ ArchDesign/
 │   ├── week-06-runtime/          # Day 36–42（00-primer.md 待生成）
 │   ├── week-07-observability/    # Day 43–49（00-primer.md 待生成）
 │   └── week-08-architecture/     # Day 50–56（00-primer.md 待生成）
-├── step2/                        # 七个中间件的每日源码课、实验与复盘
+├── step2/                        # 中间件与网络库的每日源码课、实验与复盘
 │   ├── README.md
 │   ├── ROADMAP.md
-│   └── week-01-qdrant/
+│   ├── week-01-qdrant/
+│   └── week-02-muduo/
 └── workshops/                    # Step 1 工作坊索引与通用约定
     └── README.md
 ```

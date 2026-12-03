@@ -178,4 +178,4 @@ Windows（GCC 15.2）和 WSL Ubuntu（GCC 13.3）均通过 3 个 CTest 并得到
 - [ ] 为一条固定请求保存精确参照，至少准备一个合法目标被裁掉的大样本和一个值得走扫描的小样本。
 - [ ] 记录能区分故障的最小数据。先留局部候选 ID 与选择的路径，再决定需要怎样的计时或计数。修复验收同时检查合规性、最终召回和局部路径；回退时重新跑同一组请求。
 
-Day 08 转向 NGINX 的 master、worker 和配置重载。先读 HUP 的处理说明，画出新配置通过和失败时两代 worker 的状态，再追问旧请求由谁负责跑完。 [NGINX 官方进程控制说明](https://nginx.org/en/docs/control.html)
+Day 08 转向 Muduo 的 Reactor。先跑一条 TCP 回显，画出一个 socket 变得可读后，事件如何从 `epoll` 交给连接和业务回调。 [Week 02 · Muduo 导读](../../week-02-muduo/00-primer.md)
