@@ -31,7 +31,7 @@
 
 | Day | 专题 | 主题路径 | 实验或验收问题 | 状态 |
 |---|---|---|---|---|
-| 08 | 从 TCP 回显追 Reactor | `reactor-echo` | 从 `epoll_wait` 追到业务回调，对照空闲连接与收到数据后的事件 | — |
+| 08 | [从 TCP 回显追 Reactor](week-02-muduo/day-008-reactor-echo/README.md) | `reactor-echo` | 从 `epoll_wait` 追到业务回调，对照空闲连接与收到数据后的事件 | ✅ |
 | 09 | [从 accept 到 one loop per thread](week-02-muduo/day-009-accept-and-io-loops/README.md) | `accept-and-io-loops` | 比较 0 与 2 个 I/O 线程，记录 accept、连接注册和收包回调的线程 | ✅ |
 | 10 | [输入 Buffer 与 TCP 消息分帧](week-02-muduo/day-010-buffer-and-framing/README.md) | `buffer-and-framing` | 喂入拆开的帧头、拆开的负载与连续多帧，验证解析顺序和未读字节 | ✅ |
 | 11 | 非阻塞发送、写缓冲与背压 | `write-buffer-backpressure` | 固定发送负载，对照正常读与慢读，记录短写、缓冲峰值和高水位回调 | — |
