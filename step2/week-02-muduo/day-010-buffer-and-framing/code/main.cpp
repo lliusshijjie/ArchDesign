@@ -5,17 +5,17 @@
 #include "scenarios.hpp"
 
 int main() {
-  try {
-    scenarioReadFd();
-    scenarioSplitHeader();
-    scenarioSplitPayload();
-    scenarioCoalesced();
-    scenarioBadLength();
-    std::puts("ALL SCENARIOS PASSED");
-  } catch (const std::exception& e) {
-    std::fflush(stdout);
-    std::printf("FAILED: %s\n", e.what());
-    return 1;
-  }
-  return 0;
+    try {
+        scenarioReadFd();
+        scenarioSplitHeader();
+        scenarioSplitPayload();
+        scenarioCoalesced();
+        scenarioBadLength();
+        std::puts("ALL SCENARIOS PASSED");
+    } catch (const std::exception& e) {
+        std::fflush(stdout);
+        std::printf("FAILED: %s\n", e.what());
+        return 1;
+    }
+    return 0;
 }
