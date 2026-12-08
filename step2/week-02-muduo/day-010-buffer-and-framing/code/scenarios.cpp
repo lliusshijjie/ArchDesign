@@ -11,7 +11,7 @@
 
 #include "client.hpp"
 #include "framing_server.hpp"
-#include "muduo/net/Buffer.h"
+#include "input_buffer.hpp"
 
 namespace {
 
@@ -37,13 +37,12 @@ void printReads(const std::vector<ReadRecord>& rs) {
 }  // namespace
 
 void scenarioReadFd() {
-    using muduo::net::Buffer;
     std::fflush(stdout);
     std::puts("== Buffer::readFd ==");
     int sv[2];
     check(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
 
-    Buffer small(16);  // 只有 16 字节可写空间
+    InputBuffer small(16);  // 只有 16 字节可写空间
     const std::string a(10, 'a');
     ::write(sv[1], a.data(), a.size());
     int err = 0;

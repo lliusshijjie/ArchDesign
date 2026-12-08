@@ -75,35 +75,34 @@ flowchart LR
 
 ## 4. 实验
 
-实验把上游 `Buffer` 和 `LengthHeaderCodec` **原样**链接进来，一个单线程 `TcpServer` 记录每次 `onMessage` 前后 `Buffer` 的字节数和交付的帧。
+实验不依赖外部 Muduo 库或 Boost，直接复用 Day 08 的 `epoll` Reactor，并在本地实现了带 `readv` + `extrabuf` 的 `InputBuffer` 以及 `LengthHeaderCodec` 分帧解析器，记录每次回调前后缓冲字节数与交付的帧。
 
 | 文件 | 职责 |
 |---|---|
-| [`framing_server.cpp`](code/framing_server.cpp) | 单线程 `TcpServer` + 上游 codec；包装回调记录 `before / after / frames` |
+| [`input_buffer.hpp`](code/input_buffer.hpp) / [`input_buffer.cpp`](code/input_buffer.cpp) | `[prependable \| readable \| writable]` 输入缓冲、`::readv` 两段读（含 64 KiB 栈上 `extrabuf`）、`peekInt32` 与 `prepend` |
+| [`length_header_codec.hpp`](code/length_header_codec.hpp) / [`length_header_codec.cpp`](code/length_header_codec.cpp) | 4 字节大端长度前缀循环分帧、65536 上限检查与非法长度 `shutdown` 回调 |
+| [`framing_server.cpp`](code/framing_server.cpp) | 复用 Day 08 `EventLoop` 的单线程接入循环，记录每次读入后的 `before / after / frames` |
 | [`client.cpp`](code/client.cpp) | 阻塞式客户端，发送任意字节片段 |
 | [`scenarios.cpp`](code/scenarios.cpp) | 五个场景与断言 |
 | [`main.cpp`](code/main.cpp) | 编排 |
 
-客户端每发一段，就等服务端多完成一次 `onMessage` 再发下一段，这样每段对应单独一次回调，不依赖 `sleep`。
+客户端每发一段，就等服务端多完成一次读入回调再发下一段，这样每段对应单独一次回调，不依赖 `sleep`。
 
-**运行**（Ubuntu/WSL2，需要 `g++ cmake git libboost-dev`；全部在临时目录构建并自动清理）
+**运行**（Linux / WSL2，只需 `g++`、`cmake`，不依赖 Boost 或上游构建；全部在临时目录构建并自动清理）
 
 ```bash
 (
-  set -e
-  T=$(mktemp -d); trap 'rm -rf -- "$T"' EXIT
-  git clone --depth 1 --branch v2.0.2 https://github.com/chenshuo/muduo.git "$T/src"
-  cmake -S "$T/src" -B "$T/mu" -DMUDUO_BUILD_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release
-  cmake --build "$T/mu" --target muduo_net --parallel 4
-  # 假设当前目录是仓库根目录
-  cmake -S step2/week-02-muduo/day-010-buffer-and-framing/code -B "$T/lab" \
-        -DMUDUO_SRC="$T/src" -DMUDUO_BUILD="$T/mu"
-  cmake --build "$T/lab"
-  "$T/lab/framing_lab"
+  set -eu
+  build=$(mktemp -d "${TMPDIR:-/tmp}/archdesign-day010-XXXXXX")
+  trap 'rm -rf -- "$build"' EXIT
+  cmake -S step2/week-02-muduo/day-010-buffer-and-framing/code -B "$build"
+  cmake --build "$build" --parallel 2
+  cd "$build"
+  ctest --output-on-failure -V
 )
 ```
 
-**实测输出**（WSL2 Ubuntu 24.04、GCC 13.3、CMake 3.28、Boost 1.83；省略 muduo 的 INFO 日志行）
+**实测输出**（WSL2 Ubuntu 20.04、GCC 9.4.0、CMake 3.16.3，CTest `1/1` 通过）
 
 ```text
 == Buffer::readFd ==
@@ -117,19 +116,27 @@ read#  before   after    frames
 1      2        2        []
 2      4        4        []
 3      9        0        ["hello"]
+OK
 
 == 拆开的负载：先发 头+3 字节，再发剩余 ==
+read#  before   after    frames
 1      7        7        []
 2      14       0        ["0123456789"]
+OK
 
 == 连续多帧：一次发 2 帧 + 半个第 3 帧，再补齐 ==
+read#  before   after    frames
 1      20       6        ["one","two"]
 2      9        0        ["third"]
+OK
 
+ERROR Invalid length 70000
 == 非法长度：声明 70000 字节（上限 65536） ==
-(日志) ERROR Invalid length 70000 - codec.h:33
+read#  before   after    frames
 1      6        6        []
 客户端读到 EOF: 是
+OK
+
 ALL SCENARIOS PASSED
 ```
 
@@ -201,4 +208,4 @@ ALL SCENARIOS PASSED
 
 读 Day 11：`TcpConnection::sendInLoop` 和 `handleWrite`。带着问题：`write` 只写出一部分时，剩余字节放在哪里？高水位回调何时触发？
 
-> 验证范围：仅在 WSL2 Ubuntu 24.04 上构建并运行了 `code/` 的全部场景。`LengthHeaderCodec` 来自上游 `examples/asio/chat`，其 `*(int32_t*)` 取长度在 x86 上可运行，不建议照搬。
+> 验证范围：2026-12-08 在本机 WSL2 Ubuntu 20.04（GCC 9.4.0 / CMake 3.16.3）上以 `-Wall -Wextra` 无警告构建并运行了 `code/` 的全部场景（CTest `1/1` 通过，耗时 0.01s），不依赖外部 Muduo 库或 Boost；自建的 `InputBuffer::peekInt32()` 使用 `std::memcpy` + `ntohl` 避免上游示例 `codec.h` 中 `*(int32_t*)` 的未对齐读取问题。

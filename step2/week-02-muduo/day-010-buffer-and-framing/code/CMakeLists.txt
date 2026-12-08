@@ -1,16 +1,30 @@
-cmake_minimum_required(VERSION 3.20)
-project(muduo_buffer_and_framing CXX)
+cmake_minimum_required(VERSION 3.16)
+project(muduo_buffer_and_framing LANGUAGES CXX)
 
-# 先用上游 CMake 构建 muduo_net，再把两个路径传进来（见 README 的运行命令）。
-set(MUDUO_SRC "" CACHE PATH "muduo v2.0.2 源码目录")
-set(MUDUO_BUILD "" CACHE PATH "上游构建目录（含 lib/libmuduo_net.a）")
-if(NOT MUDUO_SRC OR NOT MUDUO_BUILD)
-    message(FATAL_ERROR "需要 -DMUDUO_SRC=... -DMUDUO_BUILD=...")
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "framing_lab uses Linux epoll/readv and must be built on Linux or WSL2.")
 endif()
 
 find_package(Threads REQUIRED)
-add_executable(framing_lab main.cpp framing_server.cpp client.cpp scenarios.cpp)
+
+set(DAY08_CODE "${CMAKE_CURRENT_SOURCE_DIR}/../../day-008-reactor-echo/code")
+
+add_executable(framing_lab
+    main.cpp
+    input_buffer.cpp
+    length_header_codec.cpp
+    framing_server.cpp
+    client.cpp
+    scenarios.cpp
+    "${DAY08_CODE}/channel.cpp"
+    "${DAY08_CODE}/epoll_poller.cpp"
+    "${DAY08_CODE}/event_loop.cpp"
+)
+target_include_directories(framing_lab PRIVATE "${DAY08_CODE}")
+target_link_libraries(framing_lab PRIVATE Threads::Threads)
 target_compile_features(framing_lab PRIVATE cxx_std_20)
-target_include_directories(framing_lab PRIVATE ${MUDUO_SRC})
-target_link_libraries(framing_lab PRIVATE
-    ${MUDUO_BUILD}/lib/libmuduo_net.a ${MUDUO_BUILD}/lib/libmuduo_base.a Threads::Threads)
+set_target_properties(framing_lab PROPERTIES CXX_EXTENSIONS OFF)
+target_compile_options(framing_lab PRIVATE -Wall -Wextra)
+
+enable_testing()
+add_test(NAME buffer_and_framing COMMAND framing_lab)

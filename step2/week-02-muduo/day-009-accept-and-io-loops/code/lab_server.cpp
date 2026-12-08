@@ -1,79 +1,63 @@
 ﻿#include "lab_server.hpp"
 
+#include "io_loop.hpp"
+#include "mini_tcp_server.hpp"
+
 #include <arpa/inet.h>
+#include <chrono>
+#include <csignal>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
-#include <chrono>
-#include <cstring>
-#include <thread>
-
-#include "muduo/base/CurrentThread.h"
-#include "muduo/base/Logging.h"
-#include "muduo/net/EventLoop.h"
-#include "muduo/net/TcpServer.h"
-
-using namespace muduo;
-using namespace muduo::net;
-
 namespace {
-
-Recorder* g_rec = nullptr;
-
-// Logger 输出函数在写日志的线程里被同步调用。TcpServer::newConnection 会打一行
-// "new connection [<name>]"，正好落在 accept 所在线程，借它记录 accept 线程，不改上游。
-void logSink(const char* msg, int len) {
-    static const char kKey[] = "new connection [";
-    std::string line(msg, static_cast<size_t>(len));
-    auto p = line.find(kKey);
-    if (p == std::string::npos || !g_rec) return;
-    p += sizeof(kKey) - 1;
-    auto q = line.find(']', p);
-    g_rec->add("accept", line.substr(p, q - p), CurrentThread::tid());
-}
 
 int pickFreePort() {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in a{};
     a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
     ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a);
     socklen_t n = sizeof a;
     ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &n);
-    int port = ntohs(a.sin_port);
+    int port = ::ntohs(a.sin_port);
     ::close(fd);
     return port;
 }
 
-}  // namespace
+} // namespace
 
-long currentTid() { return CurrentThread::tid(); }
+long currentTid() {
+    return muduo_mini::currentLinuxTid();
+}
 
 void runServerWithDriver(const LabOptions& opt, Recorder& rec,
                          const std::function<void(int)>& driver) {
-    g_rec = &rec;
-    Logger::setOutput(logSink);
+    ::signal(SIGPIPE, SIG_IGN);
     const int port = pickFreePort();
-    EventLoop base;
-    rec.add("base-loop", "", CurrentThread::tid());  // base loop 自己
+    muduo_mini::IoLoop base;
+    rec.add("base-loop", "", muduo_mini::currentLinuxTid());
     std::thread client;
     {
-        TcpServer server(&base, InetAddress(static_cast<uint16_t>(port), true), "lab");
+        muduo_mini::MiniTcpServer server(&base, port, "lab");
         server.setThreadNum(opt.ioThreads);
-        // 每个 I/O loop 起来时回调一次；0 线程时改在 base loop 上回调一次。
-        server.setThreadInitCallback([&rec](EventLoop*) {
-            rec.add("loop-start", "", CurrentThread::tid());
+        server.setThreadInitCallback([&rec](muduo_mini::IoLoop*) {
+            rec.add("loop-start", "", muduo_mini::currentLinuxTid());
         });
-        server.setConnectionCallback([&rec](const TcpConnectionPtr& c) {
-            rec.add(c->connected() ? "established" : "closed", c->name().c_str(),
-                    CurrentThread::tid());
+        server.setAcceptCallback([&rec](const std::string& conn_name) {
+            rec.add("accept", conn_name, muduo_mini::currentLinuxTid());
         });
-        server.setMessageCallback([&rec, &opt](const TcpConnectionPtr& c, Buffer* buf, Timestamp) {
-            std::string data = buf->retrieveAllAsString();
-            rec.add("message", c->name().c_str(), CurrentThread::tid());  // 先记录，再模拟长回调
-            if (opt.slowMs > 0 && data.rfind("slow", 0) == 0)
+        server.setConnectionCallback([&rec](const muduo_mini::MiniTcpConnectionPtr& c) {
+            rec.add(c->connected() ? "established" : "closed", c->name(),
+                    muduo_mini::currentLinuxTid());
+        });
+        server.setMessageCallback([&rec, &opt](const muduo_mini::MiniTcpConnectionPtr& c,
+                                               std::string& data) {
+            rec.add("message", c->name(), muduo_mini::currentLinuxTid());
+            if (opt.slowMs > 0 && data.rfind("slow", 0) == 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(opt.slowMs));
+            }
             c->send(data);
         });
         server.start();
@@ -83,7 +67,5 @@ void runServerWithDriver(const LabOptions& opt, Recorder& rec,
         });
         base.loop();
         client.join();
-    }  // ~TcpServer：把每条连接的销毁投递回各自的 I/O loop，然后 ~ThreadPool join 线程
-    Logger::setOutput([](const char* m, int n) { fwrite(m, 1, n, stdout); });
-    g_rec = nullptr;
+    }
 }

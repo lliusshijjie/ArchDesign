@@ -103,41 +103,39 @@ sequenceDiagram
 - `EMFILE`：`Acceptor` 用预留的 idle fd 做保护，避免监听 fd 一直可读而空转。
 - 长回调：阻塞所在 loop 的所有连接，也包括该 loop 上的定时器与跨线程投递。
 
-## 5. 实验：用真实 Muduo 观察线程归属
+## 5. 实验：自建主从 Reactor 观察线程归属
 
-[`code/`](code/) 把上游 `TcpServer` 当作黑盒链接进来，不改上游一行。
+[`code/`](code/) 不依赖外部 Muduo 库或 Boost，直接复用 Day 08 的 `epoll` Reactor，在本地实现了 `IoLoop`（`eventfd` 跨线程唤醒）、`IoLoopThreadPool`（轮询分配 I/O 线程）和 `MiniTcpServer` / `MiniTcpConnection`（accept 与连接生命周期分离）。
 
 | 文件 | 职责 |
 |---|---|
-| [`lab_server.cpp`](code/lab_server.cpp) | 建 `EventLoop`/`TcpServer`、设置回调；用 `Logger::setOutput` 截获 `new connection [...]` 日志，在它所在线程记录 `accept` |
+| [`io_loop.hpp`](code/io_loop.hpp) / [`io_loop.cpp`](code/io_loop.cpp) | `IoLoop`（封装 Day 08 `EventLoop` + `eventfd` 队列唤醒）、`IoLoopThread`、`IoLoopThreadPool` 轮询调度与 `syscall(SYS_gettid)` |
+| [`mini_tcp_server.hpp`](code/mini_tcp_server.hpp) / [`mini_tcp_server.cpp`](code/mini_tcp_server.cpp) | `MiniTcpServer`（base loop 上 `accept4` 与 `connections_` 表）和 `MiniTcpConnection`（I/O loop 上收发、写缓冲与关闭清理） |
+| [`lab_server.cpp`](code/lab_server.cpp) | 组装 `IoLoop` / `MiniTcpServer`，在 `accept`、建立、收包、关闭时向 `Recorder` 记录真实线程 tid |
 | [`recorder.cpp`](code/recorder.cpp) | 线程安全的事件记录：`kind / conn / tid` |
 | [`client.cpp`](code/client.cpp) | 阻塞式回环客户端，并计时 |
 | [`scenarios.cpp`](code/scenarios.cpp) | 两个场景及断言 |
 | [`main.cpp`](code/main.cpp) | 编排 |
 
-截获日志的原因：`Acceptor` 没有暴露钩子，而 `TcpServer::newConnection` 的日志正好由 base loop 线程同步写出。这是只读观察，没有改变行为。
-
-**运行**（Ubuntu/WSL2，需要 `g++ cmake git libboost-dev`；全部在临时目录构建并自动清理）
+**运行**（Linux / WSL2，只需 `g++`、`cmake`，不依赖 Boost 或上游构建；全部在临时目录构建并自动清理）
 
 ```bash
 (
-  set -e
-  T=$(mktemp -d); trap 'rm -rf -- "$T"' EXIT
-  git clone --depth 1 --branch v2.0.2 https://github.com/chenshuo/muduo.git "$T/src"
-  cmake -S "$T/src" -B "$T/mu" -DMUDUO_BUILD_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release
-  cmake --build "$T/mu" --target muduo_net --parallel 4
-  # 假设当前目录是仓库根目录
-  cmake -S step2/week-02-muduo/day-009-accept-and-io-loops/code -B "$T/lab" \
-        -DMUDUO_SRC="$T/src" -DMUDUO_BUILD="$T/mu"
-  cmake --build "$T/lab"
-  "$T/lab/accept_lab"
+  set -eu
+  build=$(mktemp -d "${TMPDIR:-/tmp}/archdesign-day009-XXXXXX")
+  trap 'rm -rf -- "$build"' EXIT
+  cmake -S step2/week-02-muduo/day-009-accept-and-io-loops/code -B "$build"
+  cmake --build "$build" --parallel 2
+  cd "$build"
+  ctest --output-on-failure -V
 )
 ```
 
-**实测输出**（WSL2 Ubuntu 24.04、GCC 13.3、CMake 3.28、Boost 1.83；延迟取自一次运行，略有抖动）
+**实测输出**（WSL2 Ubuntu 20.04、GCC 9.4.0、CMake 3.16.3，CTest `1/1` 通过；延迟取自一次运行，略有抖动）
 
 ```text
 == I/O 线程数 = 0, 连接数 = 3 ==
+base loop 线程 = T0；I/O loop 线程 = (无，I/O 也在 T0)
 conn   accept   established  message
 #1     T0       T0           T0
 #2     T0       T0           T0
@@ -145,6 +143,7 @@ conn   accept   established  message
 OK
 
 == I/O 线程数 = 2, 连接数 = 4 ==
+base loop 线程 = T0；I/O loop 线程 = IO1 IO2
 conn   accept   established  message
 #1     T0       IO1          IO1
 #2     T0       IO2          IO2
@@ -153,11 +152,17 @@ conn   accept   established  message
 OK
 
 == 阻塞场景: I/O 线程数 = 0；#1 回调睡 300ms ==
-连接 #2 回显延迟 = 321 ms, 连接 #3 回显延迟 = 321 ms
+连接 #2 回显延迟 = 300 ms, 连接 #3 回显延迟 = 300 ms
+OK
+
 == 阻塞场景: I/O 线程数 = 2；#1 回调睡 300ms ==
-连接 #2 回显延迟 = 0 ms, 连接 #3 回显延迟 = 309 ms
+连接 #2 回显延迟 = 0 ms, 连接 #3 回显延迟 = 300 ms
+OK
+
 == 阻塞场景: I/O 线程数 = 4；#1 回调睡 300ms ==
 连接 #2 回显延迟 = 0 ms, 连接 #3 回显延迟 = 0 ms
+OK
+
 ALL SCENARIOS PASSED
 ```
 
@@ -227,4 +232,4 @@ ALL SCENARIOS PASSED
 
 读 Day 10：`Buffer::readFd` 和 chat 示例的 `LengthHeaderCodec`。带着问题：TCP 一次回调只来了半个帧头，字节留在哪里？
 
-> 验证范围：仅在 WSL2 Ubuntu 24.04 上构建并运行了 `code/` 的全部场景；上游自带测试未运行。Day 08 材料尚未交付，本课默认读者已知 `EventLoop`、`Channel`、`Poller` 的基本分发（Day 08 的内容）。
+> 验证范围：2026-12-08 在本机 WSL2 Ubuntu 20.04（GCC 9.4.0 / CMake 3.16.3）上以 `-Wall -Wextra` 无警告构建并运行了 `code/` 的全部场景（CTest `1/1` 通过，耗时 0.91s）；上游自带测试未运行。实验直接复用 [Day 08](../day-008-reactor-echo/README.md) 的 `epoll` Reactor，不依赖外部 Muduo 库或 Boost。
