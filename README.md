@@ -28,7 +28,7 @@ Step 1 是面向已有工程经验开发者的**隔日训练计划**。每两天
 - **结构**：4 个阶段 ×（14 个核心单元 + 1 个阶段工作坊）= 60 次。
 - **核心**：48 个主题深挖 + 8 次周复盘；另加 4 个阶段工作坊。
 - **节奏**：每两天 **19:00（Asia/Shanghai）** 推进下一次；留出一天消化、补代码和读源码。
-- **当前进度**：Day 01–24 与 **工作坊 A（存储引擎压测与崩溃恢复）** 已交付。下一课是 **Day 25 · RocketMQ：CommitLog + ConsumeQueue**（W4 · 消息队列，[primer](step1/week-04-messaging/00-primer.md) 已就绪）。下一次为 **2026-12-08 19:00**，之后保持每 48 小时。
+- **当前进度**：Day 01–25 与 **工作坊 A（存储引擎压测与崩溃恢复）** 已交付。下一课是 **Day 26 · Pulsar：存算分离与 BookKeeper**（W4 · 消息队列，[primer](step1/week-04-messaging/00-primer.md) 已就绪）。下一次为 **2026-12-10 19:00**，之后保持每 48 小时。
 - **每次投入**：建议 90–120 分钟。
   - 45 分钟：读文章、画数据流；
   - 30 分钟：读指定源码/文档并做笔记；
@@ -199,7 +199,7 @@ Primer 不讲源码，先用生活类比、术语翻译和概念图建立画面�
 
 ## 5. 当前进度
 
-**总进度：25 / 60（核心 24/56，工作坊 1/4）**
+**总进度：26 / 60（核心 25/56，工作坊 1/4）**
 
 - [x] **Day 01 · 线程池：把并发关进笼子** — [文章](step1/week-01-foundations/day-001-thread-pool/README.md) · [代码](step1/week-01-foundations/day-001-thread-pool/code/)
 - [x] **Day 02 · Redis 事件循环** — [文章](step1/week-01-foundations/day-002-redis-event-loop/README.md) · [代码](step1/week-01-foundations/day-002-redis-event-loop/code/)
@@ -226,7 +226,8 @@ Primer 不讲源码，先用生活类比、术语翻译和概念图建立画面�
 - [x] **Day 22 · Kafka 日志：分段、索引与零拷贝** — [文章](step1/week-04-messaging/day-022-kafka-log/README.md) · [代码](step1/week-04-messaging/day-022-kafka-log/code/)（C++20 构建与 14/14 CTest 通过；10 万 append 9.5ms，10 万条读 1.35ms，稀疏索引 100 万 lookup 8.1ms）
 - [x] **Day 23 · Kafka Producer：批量、重试与幂等** — [文章](step1/week-04-messaging/day-023-kafka-producer/README.md) · [代码](step1/week-04-messaging/day-023-kafka-producer/code/)（C++20 构建与 14/14 CTest 通过；10 万条 send 约 14ms，336 batch，幂等 flush 约 13ms）
 - [x] **Day 24 · Kafka Consumer Group：重平衡与位移** — [文章](step1/week-04-messaging/day-024-consumer-group/README.md) · [代码](step1/week-04-messaging/day-024-consumer-group/code/)（C++20 构建与 14/14 CTest 通过；10 万 partition range 3.4ms，cooperative 31.3ms，20k offset commit 2.8ms）
-- [ ] **Day 25 · RocketMQ：CommitLog + ConsumeQueue** — 下一次（2026-12-08 19:00）
+- [x] **Day 25 · RocketMQ：CommitLog + ConsumeQueue** — [文章](step1/week-04-messaging/day-025-rocketmq-commitlog/README.md) · [代码](step1/week-04-messaging/day-025-rocketmq-commitlog/code/)（C++20 构建与 14/14 CTest 通过；10 万 put 38.5ms，10 万 CQ 重建 31.2ms）
+- [ ] **Day 26 · Pulsar：存算分离与 BookKeeper** — 下一次（2026-12-10 19:00）
 - [ ] 工作坊 B–D
 
 完整 60 次课见 [ROADMAP.md](ROADMAP.md)。
