@@ -77,7 +77,7 @@
 | 23 | [Kafka Producer：批量、重试与幂等](step1/week-04-messaging/day-023-kafka-producer/README.md) | `RecordAccumulator`、`Sender`、PID/sequence、`acks`、`max.in.flight` | 批处理、幂等生产者、在途上限、背压 | ✅ |
 | 24 | [Kafka Consumer Group：重平衡与位移](step1/week-04-messaging/day-024-consumer-group/README.md) | `GroupCoordinator`、`JoinGroup/SyncGroup`、generation、cooperative sticky | 成员协议、代际 fencing、协作式重平衡 | ✅ |
 | 25 | [RocketMQ：CommitLog + ConsumeQueue](step1/week-04-messaging/day-025-rocketmq-commitlog/README.md) | `CommitLog`、`ConsumeQueue`、`IndexFile`、事务消息、延迟消息 | 统一提交日志、异步分发、事务半消息 | ✅ |
-| 26 | Pulsar：存算分离与 BookKeeper | Broker / BookKeeper ledger / segment / tiered storage | 存算分离、分段存储、多租户、分层存储 | — |
+| 26 | [Pulsar：存算分离与 BookKeeper](step1/week-04-messaging/day-026-pulsar-bookkeeper/README.md) | Broker / BookKeeper ledger / segment / tiered storage | 存算分离、分段存储、多租户、分层存储 | ✅ |
 | 27 | 可靠投递：至少一次、幂等与 Outbox | 幂等键、去重表、transactional outbox、CDC、Saga | 幂等消费者、事务外盒、补偿、去重窗口 | — |
 | 28 | **周复盘**：Mini Broker | append-only segment + offset + consumer + ack | 把“日志”抽象成消息系统 | — |
 
@@ -180,11 +180,11 @@
 
 ## 进度记录
 
-**总进度：26 / 60（核心 25/56，工作坊 1/4）**
+**总进度：27 / 60（核心 26/56，工作坊 1/4）**
 
 | 阶段 | 核心单元 | 核心完成 | 工作坊 | 工作坊完成 | 最大收获（一句话） |
 |---|---|---|---|---|---|
 | 1 | Day 01–14 | 14 / 14 | A | 1 / 1 | 把 WAL/MemTable/SST/compaction 装起来后，才真正看见“顺序、截断、幂等”这些不变量；工作坊 A 又把它们逐条压进断电实验：安全顺序下 36 个严格场景 0 丢失，而把“截断 WAL”提前一步就丢 10/13 |
-| 2 | Day 15–28 | 11 / 14 | B | 0 / 1 | 双表 + 游标把一次 O(n) 扩容摊成每步搬 1 桶；过期则把「删除」拆成可见性、抽样回收、淘汰三条路径——回收速度由抽样率决定，25% 的 CPU 预算在常态下只用约 1%；持久化则把「快照」和「日志」拆成两个失败模型：RDB 用 fork+COW 换一致性视图，AOF 用 fsync 策略换丢失窗口，rewrite 用 base+增量保证切换不丢写；复制再用 (replid, offset) 把「全量快照 + 增量流」变成可断点续传的日志，backlog 窗口决定你能否避免全量风暴；Cluster 则把 16384 个槽做成带 epoch 的分布式映射，MOVED/ASK 分离永久与临时重定向，quorum 选主划出脑裂边界；Streams 再用「组游标 + 双层 PEL」把至少一次投递、ACK 和消费者崩溃后的认领拆成三个独立状态；缓存复盘最后把穿透/击穿/雪崩/热 key/一致性归到「负缓存 + 单飞 + 逻辑过期 + jitter + 写后删」五道护栏；Kafka 日志再用「分段 + 稀疏索引 + page cache + sendfile + 整段 retention」把大文件顺序读写的成本压到最低 |
+| 2 | Day 15–28 | 12 / 14 | B | 0 / 1 | 双表 + 游标把一次 O(n) 扩容摊成每步搬 1 桶；过期则把「删除」拆成可见性、抽样回收、淘汰三条路径——回收速度由抽样率决定，25% 的 CPU 预算在常态下只用约 1%；持久化则把「快照」和「日志」拆成两个失败模型：RDB 用 fork+COW 换一致性视图，AOF 用 fsync 策略换丢失窗口，rewrite 用 base+增量保证切换不丢写；复制再用 (replid, offset) 把「全量快照 + 增量流」变成可断点续传的日志，backlog 窗口决定你能否避免全量风暴；Cluster 则把 16384 个槽做成带 epoch 的分布式映射，MOVED/ASK 分离永久与临时重定向，quorum 选主划出脑裂边界；Streams 再用「组游标 + 双层 PEL」把至少一次投递、ACK 和消费者崩溃后的认领拆成三个独立状态；缓存复盘最后把穿透/击穿/雪崩/热 key/一致性归到「负缓存 + 单飞 + 逻辑过期 + jitter + 写后删」五道护栏；Kafka 日志再用「分段 + 稀疏索引 + page cache + sendfile + 整段 retention」把大文件顺序读写的成本压到最低 |
 | 3 | Day 29–42 | 0 / 14 | C | 0 / 1 | |
 | 4 | Day 43–56 | 0 / 14 | D | 0 / 1 | |
