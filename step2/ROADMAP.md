@@ -6,7 +6,7 @@
 |---|---|---|---|
 | 01 | [Qdrant](https://github.com/qdrant/qdrant) · Rust | [week-01-qdrant](week-01-qdrant/00-primer.md) | 如何共同控制向量检索的召回率、查询延迟和过滤范围？ |
 | 02 | [Muduo](https://github.com/chenshuo/muduo/tree/v2.0.2) · C++ | [week-02-muduo](week-02-muduo/00-primer.md) | Linux 多线程 TCP 服务如何分派事件、限制积压并安全清理连接？ |
-| 03 | [NGINX](https://github.com/nginx/nginx) · C | `week-03-nginx` | 长时间运行的代理怎样管理请求、连接和配置？ |
+| 03 | [NGINX](https://github.com/nginx/nginx) · C | [week-03-nginx](week-03-nginx/00-primer.md) | 长时间运行的代理怎样管理请求、连接和配置？ |
 | 04 | [gRPC](https://github.com/grpc/grpc) · C++ | `week-04-grpc` | 如何把跨进程消息交换封装成有生命周期的调用？ |
 | 05 | [RabbitMQ](https://github.com/rabbitmq/rabbitmq-server) · Erlang | `week-05-rabbitmq` | 发布、存储和消费分别承诺了什么？ |
 | 06 | [Envoy](https://github.com/envoyproxy/envoy) · C++ | `week-06-envoy` | 控制面的配置如何安全地改变数据面的转发行为？ |
@@ -43,7 +43,7 @@
 
 | Day | 专题 | 主题路径 | 实验或验收问题 | 状态 |
 |---|---|---|---|---|
-| 15 | Master、worker 与配置重载 | `graceful-reload` | 同时观察慢请求、新请求和两代 worker | — |
+| 15 | [Master、worker 与配置重载](week-03-nginx/day-015-graceful-reload/README.md) | `graceful-reload` | 同时观察慢请求、新请求和两代 worker | ✅ |
 | 16 | HTTP phase 与请求恢复 | `http-phase-engine` | 画出 handler 让出执行和异步恢复的位置 | — |
 | 17 | 请求内存池与清理 | `request-memory-pool` | 跟踪短生命周期对象和外部资源的清理顺序 | — |
 | 18 | Upstream 连接和代理状态机 | `upstream-proxy` | 连接拒绝与读取超时时，分别在哪层结束请求 | — |
