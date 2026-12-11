@@ -36,8 +36,8 @@
 | 10 | [输入 Buffer 与 TCP 消息分帧](week-02-muduo/day-010-buffer-and-framing/README.md) | `buffer-and-framing` | 喂入拆开的帧头、拆开的负载与连续多帧，验证解析顺序和未读字节 | ✅ |
 | 11 | [非阻塞发送、写缓冲与背压](week-02-muduo/day-011-write-buffer-backpressure/README.md) | `write-buffer-backpressure` | 固定发送负载，对照正常读与慢读，记录短写、缓冲峰值和高水位回调 | ✅ |
 | 12 | [跨线程投递、eventfd 与定时器](week-02-muduo/day-012-eventfd-and-timers/README.md) | `eventfd-and-timers` | 对照同线程与跨线程投递，阻塞一个回调，观察唤醒、任务顺序和定时器延迟 | ✅ |
-| 13 | 半关闭与连接生命周期 | `tcp-connection-lifecycle` | 对照主动 `shutdown()`、对端 EOF 和待执行任务，核对写端关闭、连接摘除与对象销毁顺序 | — |
-| 14 | **周复盘**：有界的多线程 TCP 回显服务 | `framed-echo-lab` | 组合连接归属、分帧和写入上限，对照正常读、慢读与中途断连，验证健康连接仍可回显 | — |
+| 13 | [半关闭与连接生命周期](week-02-muduo/day-013-tcp-connection-lifecycle/README.md) | `tcp-connection-lifecycle` | 对照主动 `shutdown()`、对端 EOF 和待执行任务，核对写端关闭、连接摘除与对象销毁顺序 | ✅ |
+| 14 | [**周复盘**：有界的多线程 TCP 回显服务](week-02-muduo/day-014-framed-echo-lab/README.md) | `framed-echo-lab` | 组合连接归属、分帧和写入上限，对照正常读、慢读与中途断连，验证健康连接仍可回显 | ✅ |
 
 ## W3 · NGINX
 
