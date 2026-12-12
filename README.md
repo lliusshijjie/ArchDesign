@@ -28,7 +28,7 @@ Step 1 是面向已有工程经验开发者的**隔日训练计划**。每两天
 - **结构**：4 个阶段 ×（14 个核心单元 + 1 个阶段工作坊）= 60 次。
 - **核心**：48 个主题深挖 + 8 次周复盘；另加 4 个阶段工作坊。
 - **节奏**：每两天 **19:00（Asia/Shanghai）** 推进下一次；留出一天消化、补代码和读源码。
-- **当前进度**：Day 01–26 与 **工作坊 A（存储引擎压测与崩溃恢复）** 已交付。下一课是 **Day 27 · 可靠投递：至少一次、幂等与 Outbox**（W4 · 消息队列，[primer](step1/week-04-messaging/00-primer.md) 已就绪）。下一次为 **2026-12-12 19:00**，之后保持每 48 小时。
+- **当前进度**：Day 01–27 与 **工作坊 A（存储引擎压测与崩溃恢复）** 已交付。下一课是 **Day 28 · 周复盘：Mini Broker**（W4 · 消息队列，[primer](step1/week-04-messaging/00-primer.md) 已就绪）。下一次为 **2026-12-14 19:00**，之后保持每 48 小时。
 - **每次投入**：建议 90–120 分钟。
   - 45 分钟：读文章、画数据流；
   - 30 分钟：读指定源码/文档并做笔记；
@@ -199,7 +199,7 @@ Primer 不讲源码，先用生活类比、术语翻译和概念图建立画面�
 
 ## 5. 当前进度
 
-**总进度：27 / 60（核心 26/56，工作坊 1/4）**
+**总进度：28 / 60（核心 27/56，工作坊 1/4）**
 
 - [x] **Day 01 · 线程池：把并发关进笼子** — [文章](step1/week-01-foundations/day-001-thread-pool/README.md) · [代码](step1/week-01-foundations/day-001-thread-pool/code/)
 - [x] **Day 02 · Redis 事件循环** — [文章](step1/week-01-foundations/day-002-redis-event-loop/README.md) · [代码](step1/week-01-foundations/day-002-redis-event-loop/code/)
@@ -228,7 +228,8 @@ Primer 不讲源码，先用生活类比、术语翻译和概念图建立画面�
 - [x] **Day 24 · Kafka Consumer Group：重平衡与位移** — [文章](step1/week-04-messaging/day-024-consumer-group/README.md) · [代码](step1/week-04-messaging/day-024-consumer-group/code/)（C++20 构建与 14/14 CTest 通过；10 万 partition range 3.4ms，cooperative 31.3ms，20k offset commit 2.8ms）
 - [x] **Day 25 · RocketMQ：CommitLog + ConsumeQueue** — [文章](step1/week-04-messaging/day-025-rocketmq-commitlog/README.md) · [代码](step1/week-04-messaging/day-025-rocketmq-commitlog/code/)（C++20 构建与 14/14 CTest 通过；10 万 put 38.5ms，10 万 CQ 重建 31.2ms）
 - [x] **Day 26 · Pulsar：存算分离与 BookKeeper** — [文章](step1/week-04-messaging/day-026-pulsar-bookkeeper/README.md) · [代码](step1/week-04-messaging/day-026-pulsar-bookkeeper/code/)（C++20 构建与 14/14 CTest 通过；5 万 publish 9ms，50 ledger，offload 49 个 5ms）
-- [ ] **Day 27 · 可靠投递：至少一次、幂等与 Outbox** — 下一次（2026-12-12 19:00）
+- [x] **Day 27 · 可靠投递：至少一次、幂等与 Outbox** — [文章](step1/week-04-messaging/day-027-reliable-delivery/README.md) · [代码](step1/week-04-messaging/day-027-reliable-delivery/code/)（C++20 构建与 14/14 CTest 通过；5 万订单 26.7ms，5 万消费 29.1ms，1 万重复去重 3.6ms）
+- [ ] **Day 28 · 周复盘：Mini Broker** — 下一次（2026-12-14 19:00）
 - [ ] 工作坊 B–D
 
 完整 60 次课见 [ROADMAP.md](ROADMAP.md)。
