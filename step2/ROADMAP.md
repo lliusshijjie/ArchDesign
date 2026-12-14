@@ -44,9 +44,9 @@
 | Day | 专题 | 主题路径 | 实验或验收问题 | 状态 |
 |---|---|---|---|---|
 | 15 | [Master、worker 与配置重载](week-03-nginx/day-015-graceful-reload/README.md) | `graceful-reload` | 同时观察慢请求、新请求和两代 worker | ✅ |
-| 16 | HTTP phase 与请求恢复 | `http-phase-engine` | 画出 handler 让出执行和异步恢复的位置 | — |
-| 17 | 请求内存池与清理 | `request-memory-pool` | 跟踪短生命周期对象和外部资源的清理顺序 | — |
-| 18 | Upstream 连接和代理状态机 | `upstream-proxy` | 连接拒绝与读取超时时，分别在哪层结束请求 | — |
+| 16 | [HTTP phase 与请求恢复](week-03-nginx/day-016-http-phase-engine/README.md) | `http-phase-engine` | 画出 handler 让出执行和异步恢复的位置 | ✅ |
+| 17 | [请求内存池与清理](week-03-nginx/day-017-request-memory-pool/README.md) | `request-memory-pool` | 跟踪短生命周期对象和外部资源的清理顺序 | ✅ |
+| 18 | [Upstream 连接和代理状态机](week-03-nginx/day-018-upstream-proxy/README.md) | `upstream-proxy` | 连接拒绝与读取超时时，分别在哪层结束请求 | ✅ |
 | 19 | 缓冲、临时文件与慢客户端 | `proxy-buffering` | 固定上游响应，改变下游读取速度和缓冲上限 | — |
 | 20 | 响应过滤器链 | `response-filter-chain` | 比较两种过滤顺序对响应头和数据块的影响 | — |
 | 21 | **周复盘**：可重载反向代理 | `proxy-lifecycle-lab` | 注入错误配置和慢客户端，验证旧连接与新请求的边界 | — |
