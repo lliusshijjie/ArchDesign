@@ -48,8 +48,8 @@
 | 17 | [请求内存池与清理](week-03-nginx/day-017-request-memory-pool/README.md) | `request-memory-pool` | 跟踪短生命周期对象和外部资源的清理顺序 | ✅ |
 | 18 | [Upstream 连接和代理状态机](week-03-nginx/day-018-upstream-proxy/README.md) | `upstream-proxy` | 连接拒绝与读取超时时，分别在哪层结束请求 | ✅ |
 | 19 | [缓冲、临时文件与慢客户端](week-03-nginx/day-019-proxy-buffering/README.md) | `proxy-buffering` | 固定上游响应，改变下游读取速度和缓冲上限 | ✅ |
-| 20 | 响应过滤器链 | `response-filter-chain` | 比较两种过滤顺序对响应头和数据块的影响 | — |
-| 21 | **周复盘**：可重载反向代理 | `proxy-lifecycle-lab` | 注入错误配置和慢客户端，验证旧连接与新请求的边界 | — |
+| 20 | [响应过滤器链](week-03-nginx/day-020-response-filter-chain/README.md) | `response-filter-chain` | 比较两种过滤顺序对响应头和数据块的影响 | ✅ |
+| 21 | [**周复盘**：可重载反向代理](week-03-nginx/day-021-proxy-lifecycle-lab/README.md) | `proxy-lifecycle-lab` | 注入错误配置和慢客户端，验证旧连接与新请求的边界 | ✅ |
 
 ## W4 · gRPC
 
