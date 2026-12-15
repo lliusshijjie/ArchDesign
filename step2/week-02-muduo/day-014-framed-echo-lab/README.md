@@ -102,7 +102,17 @@ rg -n "void TcpConnection::(connectEstablished|handleRead|sendInLoop|handleWrite
 | Day 09 `IoLoop` / `IoLoopThreadPool` | `base loop` + `eventfd` 跨线程调度 + 2 个工作 I/O 线程轮询 | [day-009 code](../day-009-accept-and-io-loops/code/) |
 | Day 10 `InputBuffer` / `LengthHeaderCodec` | `::readv` 两段读 + 4 字节大端长度分帧（上限 `65536`） | [day-010 code](../day-010-buffer-and-framing/code/) |
 | Day 11 `OutputBuffer` | 用户态输出缓冲、峰值统计、高水位与硬上限拦截 | [day-011 code](../day-011-write-buffer-backpressure/code/) |
-| Day 14 `FramedEchoServer` / `review_scenarios.cpp` | 组合四层状态，集成高水位计数、硬上限强踢与 `ConnSnapshot` 生命周期跟踪 | [`framed_echo_server.cpp`](code/framed_echo_server.cpp) · [`review_scenarios.cpp`](code/review_scenarios.cpp) |
+| Day 14 `FramedEchoServer` / `FramedEchoConn` | 主线程分配连接，所属 I/O 线程负责分帧回显、记录高水位和处理超限关闭 | [服务端](code/framed_echo_server.cpp) · [单条连接](code/framed_echo_conn.cpp) |
+
+#### 建议阅读顺序
+
+1. 从 [`scenarios/framing.cpp`](code/scenarios/framing.cpp) 看客户端如何分三次发送 `hello`，再找到服务端的 `server.start()` 和 `base.loop()`。
+2. 在 [`framed_echo_server.hpp`](code/framed_echo_server.hpp) 找到连接表和线程池，跟进 [`framed_echo_server.cpp`](code/framed_echo_server.cpp) 的 `handleAccept()`，看新连接如何交给目标 I/O 线程。
+3. 对照 [`framed_echo_conn.hpp`](code/framed_echo_conn.hpp) 的输入、输出缓冲区，沿 [`framed_echo_conn.cpp`](code/framed_echo_conn.cpp) 的 `handleRead() → echoFrame() → sendInLoop()` 追踪回显。写不完时继续看 `handleWrite()`。
+4. 对照 [默认配置](code/server_config.hpp) 和 [慢读实验](code/scenarios/slow_isolation.cpp) 的 `ServerConfig`，观察 `sendInLoop()` 在何时记录高水位、何时调用 `handleClose()`。
+5. 用 [断连实验](code/scenarios/disconnect_cleanup.cpp) 追踪 `handleClose() → removeConnectionInLoop() → connectDestroyed()`，核对 `ConnSnapshot` 中的连接表移除、Channel 移除和析构标记。
+
+命令行入口在 [`main.cpp`](code/main.cpp)，[`review_scenarios.cpp`](code/review_scenarios.cpp) 按参数选择实验。三组实验共用的客户端收发、组帧和快照打印代码集中在 [`scenario_support.hpp`](code/scenarios/scenario_support.hpp) 和 [`scenario_support.cpp`](code/scenarios/scenario_support.cpp)。
 
 ### 3.2 在系统临时目录构建并运行
 
@@ -216,7 +226,7 @@ raise SystemExit(res.returncode)
 
 **练习**
 
-1. **基础**：在 `review_scenarios.cpp` 的 `scenario_slow_isolation` 中把 `io_threads` 改成 `1`（慢连接与健康连接共用同一个 `I/O loop`），观察并解释 `healthy_max_ms` 与整体行为发生了什么变化。
+1. **基础**：在 [`scenarios/slow_isolation.cpp`](code/scenarios/slow_isolation.cpp) 的 `scenario_slow_isolation` 中把 `io_threads` 改成 `1`（慢连接与健康连接共用同一个 `I/O loop`），观察并解释 `healthy_max_ms` 与整体行为发生了什么变化。
 2. **进阶**：在 `FramedEchoConn` 中去掉 `max_output_bytes` 强踢，改用 Day 11 的“高水位暂停读取（`channel_.disableReading()`）+ 写空恢复读取（`enableReading()`）”实现流量背压，验证慢连接是否会靠 TCP 窗口把压力反推回对端。
 3. **挑战**：引入 Day 12 的 `TimerQueue`，为 `FramedEchoServer` 增加“空闲连接 5 秒无收发自动 `shutdown()` + 半关闭 2 秒超时 `forceClose()`”，并在 `disconnect_cleanup` 里注入一个不发不收的僵尸客户端验证其按时回收。
 

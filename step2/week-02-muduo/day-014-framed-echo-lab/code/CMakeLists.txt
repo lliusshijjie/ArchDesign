@@ -15,7 +15,12 @@ set(DAY11_CODE "${CMAKE_CURRENT_SOURCE_DIR}/../../day-011-write-buffer-backpress
 add_executable(framed_echo_lab
     main.cpp
     framed_echo_server.cpp
+    framed_echo_conn.cpp
     review_scenarios.cpp
+    scenarios/scenario_support.cpp
+    scenarios/framing.cpp
+    scenarios/slow_isolation.cpp
+    scenarios/disconnect_cleanup.cpp
     "${DAY08_CODE}/channel.cpp"
     "${DAY08_CODE}/epoll_poller.cpp"
     "${DAY08_CODE}/event_loop.cpp"
@@ -25,6 +30,7 @@ add_executable(framed_echo_lab
     "${DAY11_CODE}/output_buffer.cpp"
 )
 target_include_directories(framed_echo_lab PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
     "${DAY08_CODE}" "${DAY09_CODE}" "${DAY10_CODE}" "${DAY11_CODE}")
 target_link_libraries(framed_echo_lab PRIVATE Threads::Threads)
 target_compile_features(framed_echo_lab PRIVATE cxx_std_20)
