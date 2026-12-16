@@ -28,7 +28,7 @@ Step 1 是面向已有工程经验开发者的**隔日训练计划**。每两天
 - **结构**：4 个阶段 ×（14 个核心单元 + 1 个阶段工作坊）= 60 次。
 - **核心**：48 个主题深挖 + 8 次周复盘；另加 4 个阶段工作坊。
 - **节奏**：每两天 **19:00（Asia/Shanghai）** 推进下一次；留出一天消化、补代码和读源码。
-- **当前进度**：Day 01–28 与 **工作坊 A（存储引擎压测与崩溃恢复）** 已交付。下一课是 **Day 29 · Raft 选举与日志复制**（W5 的第一课；进入新 week 前先读/补 `step1/week-05-coordination/00-primer.md`）。下一次为 **2026-12-16 19:00**，之后保持每 48 小时。
+- **当前进度**：Day 01–29 与 **工作坊 A（存储引擎压测与崩溃恢复）** 已交付。下一课是 **Day 30 · Raft 读、快照与成员变更**（W5 · 协调专题，[primer](step1/week-05-coordination/00-primer.md) 已就绪）。下一次为 **2026-12-18 19:00**，之后保持每 48 小时。
 - **每次投入**：建议 90–120 分钟。
   - 45 分钟：读文章、画数据流；
   - 30 分钟：读指定源码/文档并做笔记；
@@ -178,7 +178,7 @@ ArchDesign/
 │   │   ├── 00-primer.md
 │   │   └── ...
 │   ├── week-04-messaging/        # Day 22–28（00-primer.md 已就绪）
-│   ├── week-05-coordination/     # Day 29–35（00-primer.md 待生成）
+│   ├── week-05-coordination/     # Day 29–35（00-primer.md 已就绪）
 │   ├── week-06-runtime/          # Day 36–42（00-primer.md 待生成）
 │   ├── week-07-observability/    # Day 43–49（00-primer.md 待生成）
 │   └── week-08-architecture/     # Day 50–56（00-primer.md 待生成）
@@ -199,7 +199,7 @@ Primer 不讲源码，先用生活类比、术语翻译和概念图建立画面�
 
 ## 5. 当前进度
 
-**总进度：29 / 60（核心 28/56，工作坊 1/4）**
+**总进度：30 / 60（核心 29/56，工作坊 1/4）**
 
 - [x] **Day 01 · 线程池：把并发关进笼子** — [文章](step1/week-01-foundations/day-001-thread-pool/README.md) · [代码](step1/week-01-foundations/day-001-thread-pool/code/)
 - [x] **Day 02 · Redis 事件循环** — [文章](step1/week-01-foundations/day-002-redis-event-loop/README.md) · [代码](step1/week-01-foundations/day-002-redis-event-loop/code/)
@@ -230,7 +230,8 @@ Primer 不讲源码，先用生活类比、术语翻译和概念图建立画面�
 - [x] **Day 26 · Pulsar：存算分离与 BookKeeper** — [文章](step1/week-04-messaging/day-026-pulsar-bookkeeper/README.md) · [代码](step1/week-04-messaging/day-026-pulsar-bookkeeper/code/)（C++20 构建与 14/14 CTest 通过；5 万 publish 9ms，50 ledger，offload 49 个 5ms）
 - [x] **Day 27 · 可靠投递：至少一次、幂等与 Outbox** — [文章](step1/week-04-messaging/day-027-reliable-delivery/README.md) · [代码](step1/week-04-messaging/day-027-reliable-delivery/code/)（C++20 构建与 14/14 CTest 通过；5 万订单 26.7ms，5 万消费 29.1ms，1 万重复去重 3.6ms）
 - [x] **Day 28 · 周复盘：Mini Broker** — [文章](step1/week-04-messaging/day-028-mini-broker/README.md) · [代码](step1/week-04-messaging/day-028-mini-broker/code/)（C++20 构建与 14/14 CTest 通过；10 万 produce 13.6ms，10 万 fetch 11.8ms）
-- [ ] **Day 29 · Raft 选举与日志复制** — 下一次（2026-12-16 19:00）
+- [x] **Day 29 · Raft 选举与日志复制** — [文章](step1/week-05-coordination/day-029-raft-election/README.md) · [代码](step1/week-05-coordination/day-029-raft-election/code/)（C++20 构建与 14/14 CTest 通过；1 万条命令复制 2.3ms，3 节点日志一致）
+- [ ] **Day 30 · Raft 读、快照与成员变更** — 下一次（2026-12-18 19:00）
 - [ ] 工作坊 B–D
 
 完整 60 次课见 [ROADMAP.md](ROADMAP.md)。
