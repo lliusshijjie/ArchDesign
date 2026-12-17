@@ -7,7 +7,7 @@
 | 01 | [Qdrant](https://github.com/qdrant/qdrant) · Rust | [week-01-qdrant](week-01-qdrant/00-primer.md) | 如何共同控制向量检索的召回率、查询延迟和过滤范围？ |
 | 02 | [Muduo](https://github.com/chenshuo/muduo/tree/v2.0.2) · C++ | [week-02-muduo](week-02-muduo/00-primer.md) | Linux 多线程 TCP 服务如何分派事件、限制积压并安全清理连接？ |
 | 03 | [NGINX](https://github.com/nginx/nginx) · C | [week-03-nginx](week-03-nginx/00-primer.md) | 长时间运行的代理怎样管理请求、连接和配置？ |
-| 04 | [gRPC](https://github.com/grpc/grpc) · C++ | `week-04-grpc` | 如何把跨进程消息交换封装成有生命周期的调用？ |
+| 04 | [gRPC](https://github.com/grpc/grpc) · C++ | [week-04-grpc](week-04-grpc/00-primer.md) | 如何把跨进程消息交换封装成有生命周期的调用？ |
 | 05 | [RabbitMQ](https://github.com/rabbitmq/rabbitmq-server) · Erlang | `week-05-rabbitmq` | 发布、存储和消费分别承诺了什么？ |
 | 06 | [Envoy](https://github.com/envoyproxy/envoy) · C++ | `week-06-envoy` | 控制面的配置如何安全地改变数据面的转发行为？ |
 | 07 | [Apache Flink](https://github.com/apache/flink) · Java | `week-07-flink` | 无界数据上的计算如何管理时间、状态和恢复？ |
@@ -55,8 +55,8 @@
 
 | Day | 专题 | 主题路径 | 实验或验收问题 | 状态 |
 |---|---|---|---|---|
-| 22 | Proto 接口与消息成帧 | `proto-and-framing` | 对照消息、长度前缀和 HTTP/2 DATA 帧的边界 | — |
-| 23 | 双向流与 callback reactor | `bidi-reactor` | 从 `StartRead` 追到 `OnDone` 并标记消息所有权 | — |
+| 22 | [Proto 接口与消息成帧](week-04-grpc/day-022-proto-and-framing/README.md) | `proto-and-framing` | 对照消息、长度前缀和 HTTP/2 DATA 帧的边界 | ✅ |
+| 23 | [双向流与 callback reactor](week-04-grpc/day-023-bidi-reactor/README.md) | `bidi-reactor` | 从 `StartRead` 追到 `OnDone` 并标记消息所有权 | ✅ |
 | 24 | 半关闭与最终状态 | `half-close-and-status` | 客户端停止写入后仍读取响应，并检查最终状态 | — |
 | 25 | Deadline 与取消传播 | `deadline-cancellation` | 注入慢下游，观察时间预算和清理发生的时点 | — |
 | 26 | HTTP/2 流量控制 | `stream-flow-control` | 放慢读端，观察写入进度及缓冲限制 | — |
