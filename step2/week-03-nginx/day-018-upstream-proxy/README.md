@@ -1,221 +1,1137 @@
----
-day: "18"
-week: 3
-delivered_on: "2026-12-14"
-title: "Upstream 连接和代理状态机"
-tool: "NGINX release-1.28.0"
-source:
-  - "src/http/ngx_http_upstream.c: ngx_http_upstream_init_request, ngx_http_upstream_connect, ngx_http_upstream_send_request, ngx_http_upstream_process_header, ngx_http_upstream_send_response, ngx_http_upstream_next, ngx_http_upstream_finalize_request"
-  - "src/http/modules/ngx_http_proxy_module.c: ngx_http_proxy_handler, ngx_http_proxy_create_request, ngx_http_proxy_process_status_line"
-patterns:
-  - "把一次代理转发拆分为 Connecting -> SendingRequest -> ReadingHeader -> StreamingBody 显式状态机"
-  - "以 header_sent（响应头已发出）作为不可逆提交边界，截断发体阶段的 next_upstream 退避重试"
-  - "连接阶段拒绝收口在 upstream_connect（502），读头超时收口在 upstream_read_header（504）"
-  - "头已发出的发体阶段超时不再吐 504，只能置错于 upstream_read_body 并关闭下游截断流"
-prerequisites:
-  - "Week 03 导读"
-  - "Day 16 HTTP phase 与请求恢复"
-  - "Day 17 请求内存池与清理"
-estimated_minutes: 105
-primary_language: "C++20"
-environment: "Linux / WSL2"
----
+# Day 018 · NGINX Upstream 连接与代理状态机
 
-# Day 18 · Upstream 连接和代理状态机
+今天进入 [NGINX 第四课：Upstream 连接和代理状态机](D:/my_project/ArchDesign/step2/week-03-nginx/day-018-upstream-proxy/README.md)。
 
-> 反向代理的生死边界画在“是否已经向客户端发出响应头（`header_sent`）”这一行：在发出响应头之前，上游连接被拒（`ECONNREFUSED`）或读响应头超时（`504`）都可以安全调用 `next_upstream` 切换下一台后端，最终统一由网关生成 `502`/`504`；一旦把 `200 OK` 响应头写进了下游 socket，重试大门便彻底关上——此时上游再卡死只能截断连接，而绝不能在体部半途夹塞一条 `504`。
+前三节课我们已经分别学习了：
 
-## 0. 工程问题与运行前预测
+| 课程        | 核心知识点                                 |
+| ----------- | ------------------------------------------ |
+| Day 015     | Master-Worker、进程管理、平滑重载          |
+| Day 016     | HTTP Phase、异步挂起与恢复                 |
+| Day 017     | 请求内存池、资源生命周期管理               |
+| **Day 018** | **反向代理、非阻塞连接、状态机、故障转移** |
 
-反向代理上线后，后端节点抖动、慢接口卡死或进程假死是最常态的线上故障，状态机设计一旦含糊就会制造出四类高危 Bug：
+今天终于来到了 NGINX 最核心的业务功能之一——**反向代理**。
 
-1. **连接被拒与读头超时全部混成 500**：调用方分不清是“后端端口没起（`502`）”还是“后端收了请求不吐头（`504`）”，监控告警完全失真；
-2. **`header_sent` 之后还在做 `proxy_next_upstream`**：第一台后端刚给下游吐完 `HTTP/1.1 200 OK` 和 16 字节响应体就卡死，代理竟然又重连第二台后端把第二份 `HTTP/1.1 200 OK` 接进同一个响应体里，导致客户端解析彻底错乱甚至重复扣款；
-3. **体部超时强行向下游补写 `504 Gateway Timeout`**：客户端以为自己在收文件正文，突然读到一段文本 `HTTP/1.1 504...` 被拼进了下载二进制里；
-4. **同步阻塞 `connect()`**：一条死 IP 触发长达数十秒的内核 SYN 重传，把整个单线程 Worker 钉死在状态机入口。
+还记得你刚开始学习 NGINX 时说的那句话吗？
 
-今天通过真实回环 TCP socket 与 `epoll` 状态机实验，回答**连接拒绝与读取超时时，分别在哪层结束请求**，聚焦四个问题：
+> 我理解的是将客户端的请求转到服务端的某个接口上。
 
-1. 非阻塞 `connect()` 遇到已关闭端口时，`EPOLLOUT | EPOLLERR` 与 `getsockopt(SO_ERROR)` 如何在 `upstream_connect` 层捕获 `ECONNREFUSED` 并收敛为 `502`（或切下一台节点）？
-2. 后端已经 `accept` 却迟迟不回 `\r\n\r\n` 响应头，超时由哪个阶段接管？为什么此时还能安全切换节点，全失败则收敛为 `504`？
-3. 一旦从上游读到 `\r\n\r\n` 并把响应头写回下游客户端，`header_sent` 置位后如果读取剩余 body 再次超时，状态机在哪个层终结请求？为什么严禁重试和重发状态码？
-4. 为什么下游收到了 `200 OK` + 部分 body + EOF 而不是 `504` 文本？
+今天我们就从源码层面研究这个转发过程究竟是如何实现的。
 
-### 运行前预测
+------
 
-- **预测 1（连接拒绝与头前故障转移）**：单独连接已关闭的回环端口时，`connect()` 路径在 `upstream_connect` 层拿到 `ECONNREFUSED` 并返回 `502 Bad Gateway`（`attempts=1`、`header_sent=0`）；而在 `[dead_port, healthy_backend]` 池上开启 `retry_on_error` 时，第一台失败触发 `next_upstream`，`attempts=2` 从第二台拿到 `200 OK`。
-- **预测 2（读响应头超时）**：后端处于 `kHangBeforeHeader` 模式时，`UpstreamProxy` 停在 `kReadingHeader`，等待 `read_timeout_ms=150` 后直接于 `upstream_read_header` 层结束请求并返回 `504 Gateway Timeout`（`header_sent=0`）。
-- **预测 3（头已发后的体部超时边界）**：对 `[kHangMidBody, backup]` 开启 `retry_on_timeout=true`，第一台后端发完 `200 OK`（`Content-Length: 100`）与 `PARTIAL_16_BYTES` 后挂死；`header_sent` 已置为 `1`，`150ms` 超时触发后代理**绝不**重试 `backup`（`backup_calls=0`、`attempts=1`），也不会补写 `504`，而是在 `upstream_read_body` 层直接关闭下游流让客户端收到 `EOF`。
+# 一、什么是 Upstream？
 
-## 1. 架构设计：Upstream 四段状态机与不可逆边界
+假设现在有如下架构。
 
-`ProxySession` 以单条 `epoll` 事件循环串联下游请求接入与上游 peer 轮询切换：
-
-```mermaid
-stateDiagram-v2
-    [*] --> kConnecting: startNextPeer() 非阻塞 connect
-    kConnecting --> kSendingRequest: 可写且 SO_ERROR == 0
-    kConnecting --> nextPeer: ECONNREFUSED / 超时 且 header_sent==0
-    kSendingRequest --> kReadingHeader: 请求头完整写完
-    kReadingHeader --> kStreamingBody: 读到 \r\n\r\n，转发头并置 header_sent=true
-    kReadingHeader --> nextPeer: 超时/断流 且 header_sent==0
-    kStreamingBody --> kDone: 收到完整 Content-Length 或 EOF
-    kStreamingBody --> kFailed: 读取超时 / 半截断流（ended_layer=upstream_read_body，禁重试）
-    nextPeer --> kConnecting: 尚有候选节点且策略允许
-    nextPeer --> kFailed: 节点耗尽 -> 502 (connect) / 504 (read_header)
+```
+客户端                NGINX               后端服务器
+  │                     │                     │
+  │──── HTTP 请求 ─────►│                     │
+  │                     │──── HTTP 请求 ─────►│
+  │                     │                     │
+  │                     │◄─── HTTP 响应 ──────│
+  │◄──── HTTP 响应 ─────│                     │
 ```
 
-各终止分层、状态标志与客户端观测现象对照：
+在 NGINX 的视角下，有两个非常重要的概念。
 
-| 终止分层 (`ended_layer`) | `header_sent` 状态 | 触发原因 | 是否允许 `next_upstream` | 下游最终收到 |
-|---|---|---|---|---|
-| `upstream_connect` | `false` | `ECONNREFUSED` / `connect_timeout` 且候选耗尽 | **允许**（受 `retry_on_error`/`timeout` 控制） | `502 Bad Gateway`（拒绝）或 `504`（超时） |
-| `upstream_read_header` | `false` | 后端不回 `\r\n\r\n` 直到 `read_timeout` 到期 | **允许**（注意非幂等 POST 需在策略层面谨慎配置） | `504 Gateway Timeout` |
-| `upstream_read_body` | **`true`** | 响应头已发出，体部读超时或后端半途断连 | **严禁重试**（请求结果已向客户端部分提交） | 已发出的 `200 OK` 头 + 部分 Body + TCP `EOF` 截断 |
-| `completed` | `true` | 完整收到约定长度响应并送达客户端 | N/A | 完整 `200 OK` 与全部 Body |
+| 概念               | 含义                       |
+| ------------------ | -------------------------- |
+| Downstream（下游） | 向 NGINX 发起请求的客户端  |
+| Upstream（上游）   | NGINX 向其请求资源的服务器 |
 
-## 2. 上游 NGINX 源码走读（`release-1.28.0`）
-
-对应实现集中在 `upstream` 通用框架与 `proxy` 协议模块两份核心代码里：
-
-1. **通用 Upstream 生命周期发动机**：[`src/http/ngx_http_upstream.c`](https://github.com/nginx/nginx/blob/release-1.28.0/src/http/ngx_http_upstream.c)
-   - `ngx_http_upstream_init_request()`：创建 `r->upstream` 状态结构体、构造要发往后端的请求链（调用协议钩子 `u->create_request`），随后通过负载均衡器选取后端地址并启动连接。
-   - `ngx_http_upstream_connect()`：通过 `ngx_event_connect_peer()` 发起非阻塞 TCP `connect`，挂上连接超时定时器 `proxy_connect_timeout`；一旦可写即转入 `ngx_http_upstream_send_request()` 写请求并挂 `proxy_send_timeout`。
-   - `ngx_http_upstream_process_header()`：从上游读数据并调用协议回调 `u->process_header` 切出响应头；读满前每轮重置 `proxy_read_timeout`。只要响应头还没发往下游，任何 `ECONNREFUSED`、`ETIMEDOUT` 或异常 EOF 都会调 `ngx_http_upstream_next()` 切换下一台节点，若无候选节点可用，则分别以 `502` / `504` 交给 `ngx_http_upstream_finalize_request()` 结束。
-   - `ngx_http_upstream_send_response()`：一旦通过 `ngx_http_send_header(r)` 把响应头交给过滤器写向下游，`r->header_sent` 即变为真；之后如果再触发读体部超时或中断，状态流直接结束请求并置断连错误，**不会**再走 `ngx_http_upstream_next()`。
-2. **HTTP 协议适配插件**：[`src/http/modules/ngx_http_proxy_module.c`](https://github.com/nginx/nginx/blob/release-1.28.0/src/http/modules/ngx_http_proxy_module.c)
-   - `ngx_http_proxy_handler()` 作为 `CONTENT` 阶段处理器把控制权转入 `ngx_http_upstream_init(r)`，并注入了如何拼装反代请求头（`ngx_http_proxy_create_request`）、如何逐行解析上游状态行（`ngx_http_proxy_process_status_line`）等回调，从而让同一套 `upstream` 状态机也能复用在 FastCGI、uWSGI、gRPC 上。
-
-### 同步核对上游符号的检索命令
-
-```bash
-rg -n "ngx_http_upstream_init_request|ngx_http_upstream_connect|ngx_http_upstream_send_request|ngx_http_upstream_process_header|ngx_http_upstream_next" \
-  src/http/ngx_http_upstream.c
-rg -n "ngx_http_proxy_handler|ngx_http_proxy_process_status_line" \
-  src/http/modules/ngx_http_proxy_module.c
+```
+      Downstream                 Upstream
+           │                         │
+           ▼                         ▼
+客户端 ◄────────────► NGINX ◄────────────► 后端服务
+                       │
+                同时扮演两种角色
+                 Server + Client
 ```
 
-### 可迁移的 5 项工程手法
+这意味着，在典型的 HTTP/1.1 反向代理场景中，NGINX 需要同时管理两条 TCP 连接。
 
-1. **以客户端可见性划分“可重试提交点”**：不只代理层，RPC 网关与消息转发也必须把“首字节响应尚未提交给调用方”作为自动重试边界（对照 gRPC Day 27 的 Retry Commit Boundary）。
-2. **协议无关状态机 + 协议回调解耦**：通用状态机只管连接、超时、缓冲与 `next` 选路，具体如何编码请求与解析状态行全部拆给模块回调。
-3. **`SO_ERROR` 二次体检消除假连接就绪**：非阻塞 `connect()` 返回 `EINPROGRESS` 后，`epoll` 报 `EPOLLOUT` 既可能是连接成功也可能是异步 `ECONNREFUSED`，必须立即查 `getsockopt(SOL_SOCKET, SO_ERROR)` 才能定性。
-4. **超时时钟按阶段独立清零重置**：`connect_timeout`、`send_timeout` 与每次收到可读字节后重置的 `read_timeout` 分阶段生效，区分“连不上”、“发不动”和“回不出”。
-5. **错误归因精确落到状态层**：暴露 `ended_layer`（对应 NGINX 日志 `$upstream_status` / `$upstream_response_time`），运维一看就知道问题是出在建连、等首包还是传体中断。
+```
+int downstream_fd;  // 与客户端的连接
 
-### 不适用边界（反例）
+int upstream_fd;    // 与后端服务器的连接
+```
 
-- **全双工长流或消息帧多路复用协议（如 HTTP/2 后端流、WebSocket 双向帧隧道）**：传统半双工 `send request -> process header -> stream body` 三段状态机默认响应跟着一次单向请求头结束；双向全双工通道需要像 Day 19/23 那样独立并行维护双向读写泵，而不是先切头再切体。
-- **需要“体部断点续传透明拼接”的特殊下载代理**：如果在 `header_sent == true` 且带 `Range` 协议的前提下仍希望后端失败时由代理内部无感拼好后段，必须在应用层自持 `Range` 偏移重新发起后端分段请求，而不是沿用 NGINX 原生的单请求状态机。
+这两条连接拥有各自独立的：
 
-## 3. 故障定位表与 PR 评审练习
+- Socket。
+- 接收缓冲区。
+- 发送缓冲区。
+- 读写事件。
+- 超时状态。
+- 连接生命周期。
 
-### 第一断点定位表
+### 结合我们自己的 Windows 补丁代理
 
-| 故障现象 | 第一断点检查点 | 常见根因 | 修复方向 |
-|---|---|---|---|
-| 连接关闭的后端在压测里直接返 `200` 空白或阻塞到超时才报错 | `ProxySession::handleUpstreamEvent()` 的 `kConnecting` | 收到 `EPOLLOUT` 就直接切 `kSendingRequest`，没检查 `getsockopt(SO_ERROR)` 导致后续 `send()` 才报错 | 切出 `kConnecting` 前强制检查 `SO_ERROR == 0`，非零按建连失败处理 |
-| 后端已断流，代理却一直在 `kStreamingBody` 死等至超时 | `ProxySession::readUpstreamBytes()` 的 `eof` 分支 | `Content-Length: 100` 但只发 16 字节后收到 `recv == 0`，只判断了 `length_satisfied` 却没拦截 `eof` | `eof && body < Content-Length` 时立即判定 `premature_eof_mid_body` 终止流 |
-| 后端传体一半超时，客户端收到的下载文件末尾竟多出一截 `HTTP/1.1 504...` | `ProxySession::failSession()` / `handleTimeout()` | 统一错误处理忘了判断 `outcome_.header_sent`，把 `504` 错误包写进了已开启的响应体 | `header_sent` 一旦为真，严禁调 `sendErrorResponse`，直接断流收口 |
-| 第一台慢后端 `200 OK` 发了半截超时后，后台第二台冗余后端居然又被调用了（`POST` 重复写入） | `ProxySession::canRetry()` | 只检查了 `next_peer_idx_ < peers_.size()`，忘记把 `if (outcome_.header_sent) return false;` 作为硬前提 | 把 `!outcome_.header_sent` 置为所有 `next_upstream` 路径的第一前置拦截 |
+```
+普通客户端            代理客户端             微软 CDN
+    │                    │                     │
+    │──── HTTP:8447 ────►│                     │
+    │                    │──── HTTPS:443 ─────►│
+    │                    │                     │
+    │                    │◄──── 补丁数据 ──────│
+    │◄──── 补丁数据 ─────│                     │
+```
 
-### PR 变更评审练习
+这里普通客户端属于 Downstream，微软 CDN 属于 Upstream。
 
-假设同事为了“提高可用性，尽量不让客户端看到断流”，提交了如下补丁：
+------
 
-```cpp
-bool ProxySession::canRetry(bool is_timeout) {
-    if (next_peer_idx_ >= peers_.size()) {
-        return false;
-    }
-    return is_timeout ? policy_.retry_on_timeout : policy_.retry_on_error;
+# 二、反向代理为什么需要状态机？
+
+假设让我们使用 C++ 实现一个最简单的反向代理。
+
+```
+void proxyRequest(int client_fd)
+{
+    auto request = recvRequest(client_fd);
+
+    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    connect(server_fd, ...);
+
+    sendRequest(server_fd, request);
+
+    auto response = recvResponse(server_fd);
+
+    sendResponse(client_fd, response);
+
+    close(server_fd);
 }
 ```
 
-如果把 `if (outcome_.header_sent) return false;` 删掉，并允许在 `kStreamingBody` 超时调用 `startNextPeer()`，线上会发生什么破坏？
-- **评审结论（Must Request Changes）**：
-  1. **响应流协议污染**：下游客户端早就收到了第一台服务器发出的 `HTTP/1.1 200 OK`、`Content-Length` 与前 16 字节正文；此时重新连向第二台后端，`startNextPeer()` 会把第二台完整的 `HTTP/1.1 200 OK\r\n...` 当成第一台正文的第 17 字节接着往同一个 socket 里写，彻底破坏 HTTP 帧结构；
-  2. **非幂等操作双写风险**：对于扣费/下单等请求，第一台后端可能已经落库只是回传响应慢或半途抖动，头后重试会让第二台后端再次执行业务逻辑。
+逻辑看起来非常简单。
 
-## 4. C++20 实验与实时验证
+但结合前两天学习的知识，你应该马上就能发现问题。
 
-实验源码位于 [code/](code/)，零第三方库依赖：
-
-- [CMakeLists.txt](code/CMakeLists.txt)：Linux 平台检查、链接 `Threads::Threads` 并配置 3 组 CTest 用例；
-- [mock_upstreams.hpp](code/mock_upstreams.hpp) / [mock_upstreams.cpp](code/mock_upstreams.cpp)：用独立回环 `MockUpstreamServer` 模拟健康节点、收完请求头不回头的 `kHangBeforeHeader`、发出头和 16B 正文后卡死的 `kHangMidBody`，以及通过立即关闭已绑定回环端口制造稳定 `ECONNREFUSED`；
-- [upstream_proxy.hpp](code/upstream_proxy.hpp) / [upstream_proxy.cpp](code/upstream_proxy.cpp)：实现单线程非阻塞 `epoll` 代理状态机、分阶段超时、真实 `SO_ERROR` 检测、`header_sent` 提交界线与 `ended_layer` 归因；
-- [proxy_scenarios.hpp](code/proxy_scenarios.hpp) / [proxy_scenarios.cpp](code/proxy_scenarios.cpp) / [main.cpp](code/main.cpp)：三组端到端故障验证用例。
-
-### 在 Linux 或 WSL2 构建并运行测试
-
-```bash
-(
-  set -euo pipefail
-  build=$(mktemp -d /tmp/day018-build-XXXXXX)
-  trap 'rm -rf -- "$build"' EXIT
-  cmake -S step2/week-03-nginx/day-018-upstream-proxy/code -B "$build"
-  cmake --build "$build" --parallel 4
-  (cd "$build" && ctest --output-on-failure -V)
-)
+```
+connect(...);        // 可能阻塞
+sendRequest(...);    // 可能阻塞
+recvResponse(...);   // 可能阻塞
+sendResponse(...);   // 可能阻塞
 ```
 
-### 实测输出（WSL2 Ubuntu 20.04 / Linux 6.6.87 / GCC 9.4.0 / CMake 3.16.3）
+假设后端服务器需要 5 秒才能返回响应，整个 Worker 就可能被阻塞 5 秒。
 
-在 WSL2 Ubuntu 20.04（`g++ 9.4.0`、`cmake 3.16.3`、`-Wall -Wextra`）下零警告编过并运行全部 3 项 CTest，实测输出如下：
+因此 NGINX 将整个代理过程拆分成多个可以独立等待和恢复的状态。
 
-```text
-1: === Scenario 1: connect_refused_and_failover ===
-1: [single closed port] status=502 ended_layer=upstream_connect attempts=1 header_sent=0 err=Connection refused
-1: [next_upstream failover] status=200 ended_layer=completed attempts=2 selected=healthy-peer body_bytes=15
-1: PASS: Scenario 1 verified upstream_connect 502 and pre-header next_upstream failover.
-1/3 Test #1: day018_connect_refused_and_failover ...   Passed    0.00 sec
-
-2: === Scenario 2: header_read_timeout_504 ===
-2: [header timeout] status=504 ended_layer=upstream_read_header header_sent=0 attempts=1 err=header_read_timeout
-2: PASS: Scenario 2 verified 504 Gateway Timeout converged in upstream_read_header.
-2/3 Test #2: day018_header_read_timeout_504 ........   Passed    0.15 sec
-
-3: === Scenario 3: mid_body_timeout_post_header ===
-3: [mid-body timeout] http_status=200 ended_layer=upstream_read_body header_sent=1 attempts=1 backup_calls=0 body_bytes=16 client_saw_eof=1
-3: PASS: Scenario 3 verified post-header boundary blocks next_upstream and closes stream cleanly.
-3/3 Test #3: day018_mid_body_timeout_post_header ...   Passed    0.15 sec
-
-100% tests passed, 0 tests failed out of 3
+```
+          Connecting
+           建立连接
+               │
+               ▼
+        SendingRequest
+          发送请求
+               │
+               ▼
+         ReadingHeader
+          读取响应头
+               │
+               ▼
+         StreamingBody
+          转发响应体
+               │
+               ▼
+              Done
 ```
 
-对照运行结果与运行前预测：
-- **Scenario 1**：单节点关闭端口停在 `upstream_connect`（`status=502`, `err=Connection refused`）；加挂第二台健康后端后自动故障转移成功（`attempts=2`, `selected=healthy-peer`, `status=200`）。
-- **Scenario 2**：后端收头不回包在 `150ms` 后精准收口在 `upstream_read_header`（`status=504`, `header_sent=0`）。
-- **Scenario 3**：第一台后端下发 `200 OK` 与 `16` 字节后卡死，`150ms` 后虽设了 `retry_on_timeout=true`，但因 `header_sent=1`，备用后端 `backup_calls=0`，请求停在 `upstream_read_body`，客户端见到流截断 `EOF`。
+这就是今天的核心设计——**Upstream 状态机**。
 
-*(注：本实验已完整验证于 WSL2 Linux x86_64 环境，未在原生 macOS `kqueue` 或 Windows IOCP 下编译运行。)*
+我们的实验在 [upstream_proxy.hpp](D:/my_project/ArchDesign/step2/week-03-nginx/day-018-upstream-proxy/code/upstream_proxy.hpp) 中定义了六个状态。
 
-## 5. 迁移检查表
+```
+enum class UpstreamState
+{
+    kConnecting,
+    kSendingRequest,
+    kReadingHeader,
+    kStreamingBody,
+    kDone,
+    kFailed
+};
+```
 
-- **接口与生命周期**：代理网关是否区分了 `connect_timeout`、`send_timeout` 与每包重置的 `read_timeout`？`header_sent` 标志是否位于不可逆转状态？
-- **测试覆盖**：是否同时验证了真实内核 `ECONNREFUSED`（502）、读头挂起（504）、以及“头已发出但体卡死”（禁重试且不混入 `504`）三种状态机路径？
-- **可观测性**：访问日志是否分别记录了 `ended_layer`、候选重试次数 `attempts`、`header_sent` 以及下游可见 HTTP 状态码？
+前四个是工作状态，后两个是终止状态。
 
-## 6. 练习与自测
+真实 NGINX 主要通过事件处理函数指针的切换来表达这些状态，课程实验使用显式枚举，方便我们观察状态变化。
 
-- **基础题**：在 Scenario 1 Part B 里把 `single_policy.retry_on_error` 设为 `false`，运行并观察为何即使用两台后端，单次 `Connection refused` 也会立刻以 `502` 终止而不再尝试 `healthy-peer`。
-- **进阶题**：在 `MockUpstreamServer` 里增加一种“收到请求后返回 `HTTP/1.1 502 Bad Gateway` 文本页”的模式，并给 `ProxyPolicy` 添加 `retry_on_http_502` 开关（对照 NGINX 的 `proxy_next_upstream http_502`）：只有当后端还未通过代理向下游吐出这个 `502` 头时，才切换下一台健康后端。
-- **挑战题**：给 `ProxySession` 增加基于 `HTTP Keep-Alive` 空闲连接池复用的状态过渡：首次尝试复用旧空闲后端 socket 时如果刚发送完请求就读到后端静默关闭导致的 `EOF`（`stale keepalive`），验证在 `header_sent == false` 前自动重建一次连接的能力。
+------
 
-<details>
-<summary>自测题与答案（点击展开）</summary>
+# 三、第一个状态：Connecting
 
-1. **为什么同样叫“读超时”，发生在 `ReadingHeader` 会吐 `504`，而发生在 `StreamingBody` 却不能吐 `504`？**
-   > HTTP/1.1 响应报文在一条 TCP 流里只允许存在一个状态行和一组响应头。`ReadingHeader` 超时时，网关还没向客户端发送过一个字节的响应头，所以由网关代为构造并下发 `504 Gateway Timeout`；一旦进入了 `StreamingBody`，之前的 `200 OK` 和响应头早已经发给客户端甚至被客户端解析了，网关不可能收回已发字节，唯一合法的失败语义是直接关闭或 reset 下游流，让客户端通过 `recv() == 0` 察觉正文长度不足（`Content-Length` 不匹配或 chunked 缺少 `0\r\n\r\n`）。
-2. **如果上游后端的 `connect()` 已经拒绝连接（`ECONNREFUSED`），为什么不能永远无条件重试非幂等请求？什么条件下 `ECONNREFUSED` 重试是安全例外？**
-   > 通常 `POST` 等非幂等请求禁止重试是怕请求已经被上台服务器执行。但如果是 TCP 握手 `ECONNREFUSED`（内核明确返回 RST，没有任何业务代码接到过 SYN），请求字节根本还没发出去，因此在明确判定为未建立连接的失败（`upstream_connect` 错误，而非超时或建连后断流）时，连同 NGINX `non_idempotent` 保护默认区分对待也很安全——但一旦跨越了 `send()`，非幂等请求的超时绝不能盲目重发。
-3. **本实验中 `reserveClosedLoopbackPort()` 绑定随机端口再立刻关闭，它在真实内核上为什么能稳定模拟连接拒绝而不是等超时？**
-   > 因为目的 IP 是本地回环 `127.0.0.1` 且端口已经没有监听 socket，内核收到 `SYN` 后会立刻回 `RST` 包，非阻塞 `connect()`（或紧随其后的 `EPOLLOUT | EPOLLERR`）在亚毫秒内就会触发 `SO_ERROR == ECONNREFUSED`，不需要傻等到 `connect_timeout` 到期。
+## 3.1 非阻塞 connect
 
-</details>
+我们在学习 Muduo 的时候，已经接触过非阻塞 Socket。
 
-## 7. 模式卡片与下节预告
+```
+int fd = socket(
+    AF_INET,
+    SOCK_STREAM | SOCK_NONBLOCK,
+    0
+);
 
-- **模式名称**：Two-Phase Upstream State Machine with Commit Fence（带提交边界栅栏的上游代理状态机）
-- **核心不变量**：`header_sent == false` 允许错误归因切换与重写网关状态码（`502`/`504`）；`header_sent == true` 锁死下游响应语义，故障只能在体部流直接断连收尾。
-- **下节预告 · Day 19**：[缓冲、临时文件与慢客户端](../../ROADMAP.md#w3--nginx)——今天我们假设客户端读得足够快，明天放慢下游读取速度并固定后端吐出速率，看看当上下游流速严重失配时，NGINX 的 `event_pipe` 如何用有界内存缓冲和临时文件防止慢客户端拖垮整进程内存。
+int rc = connect(fd, ...);
+```
+
+这里的 `connect()` 存在三种主要结果。
+
+| 返回结果                           | 含义         |
+| ---------------------------------- | ------------ |
+| `rc == 0`                          | 连接立即成功 |
+| `rc == -1 && errno == EINPROGRESS` | 连接正在建立 |
+| 其他错误                           | 连接立即失败 |
+
+重点关注第二种。
+
+```
+if (errno == EINPROGRESS)
+{
+    state = UpstreamState::kConnecting;
+
+    registerEvent(fd, EPOLLOUT);
+
+    return;
+}
+```
+
+此时 TCP 三次握手可能还没有完成。
+
+```
+NGINX Worker                       后端服务器
+     │                                 │
+     │──────────── SYN ───────────────►│
+     │                                 │
+     │ connect 返回 EINPROGRESS         │
+     │                                 │
+     ▼                                 │
+处理其他请求                            │
+     │                                 │
+     │◄──────── SYN + ACK ─────────────│
+     │                                 │
+     │──────────── ACK ───────────────►│
+     │                                 │
+     ▼
+epoll 通知连接事件
+```
+
+等待 TCP 握手的工作由操作系统完成，Worker 可以继续处理其他请求。
+
+## 3.2 收到 EPOLLOUT 就代表连接成功了吗？
+
+**不能这样判断。**
+
+这是今天第一个非常重要的 Linux 网络编程知识点。
+
+非阻塞 `connect()` 完成后，无论连接成功还是连接失败，都可能产生可写事件。
+
+例如，连接一个没有进程监听的端口。
+
+```
+NGINX                        后端服务器
+  │                              │
+  │──────── SYN ────────────────►│
+  │                              │
+  │◄──────── RST ────────────────│
+  │                              │
+  ▼
+epoll 返回事件
+```
+
+因此还需要检查 `SO_ERROR`。
+
+查看 [upstream_proxy.cpp 第 263 行 (line 263)](D:/my_project/ArchDesign/step2/week-03-nginx/day-018-upstream-proxy/code/upstream_proxy.cpp#L263)。
+
+```
+int so_err = 0;
+
+socklen_t len = sizeof(so_err);
+
+int ret = getsockopt(
+    upstream_fd_,
+    SOL_SOCKET,
+    SO_ERROR,
+    &so_err,
+    &len
+);
+
+if (ret != 0 || so_err != 0)
+{
+    // 连接失败
+    return;
+}
+
+state_ = UpstreamState::kSendingRequest;
+```
+
+| SO_ERROR       | 含义       |
+| -------------- | ---------- |
+| `0`            | 连接成功   |
+| `ECONNREFUSED` | 连接被拒绝 |
+| `ETIMEDOUT`    | 连接超时   |
+| `ENETUNREACH`  | 网络不可达 |
+
+你可以将 `EPOLLOUT` 理解为一个需要进一步检查连接结果的通知。
+
+------
+
+# 四、第二个状态：SendingRequest
+
+连接成功之后，就需要向上游发送 HTTP 请求。
+
+例如客户端发送：
+
+```
+GET /user/info HTTP/1.1
+Host: www.example.com
+```
+
+NGINX 可能会重新构造请求、修改 Header，然后发送给后端。
+
+```
+send(upstream_fd, data, size, 0);
+```
+
+这里同样存在一个经典问题。
+
+**一次 `send()` 并不能保证将全部数据发送完成。**
+
+假设现在需要发送 100 KB 的请求数据。
+
+```
+请求数据
+┌──────────────────────────────────────────────┐
+│                   100 KB                     │
+└──────────────────────────────────────────────┘
+
+第一次 send()
+┌──────────────────┬───────────────────────────┐
+│    已发送 40KB    │       剩余 60KB           │
+└──────────────────┴───────────────────────────┘
+                   ↑
+               send_offset
+```
+
+此时内核发送缓冲区满了，下一次 `send()` 返回 `EAGAIN`。
+
+我们应该保存当前发送进度。
+
+```
+size_t send_offset_ = 0;
+```
+
+然后在下一次可写事件到达时继续发送。
+
+简化后的实现如下。
+
+```
+while (send_offset_ < request.size())
+{
+    ssize_t n = send(
+        fd,
+        request.data() + send_offset_,
+        request.size() - send_offset_,
+        MSG_NOSIGNAL
+    );
+
+    if (n > 0)
+    {
+        send_offset_ += n;
+    }
+    else if (errno == EINTR)
+    {
+        continue;
+    }
+    else if (errno == EAGAIN)
+    {
+        return;
+    }
+    else
+    {
+        handleError();
+        return;
+    }
+}
+```
+
+数据全部发送完成后，切换状态。
+
+```
+state_ = UpstreamState::kReadingHeader;
+```
+
+同时将监听事件切换为以可读事件为主。
+
+```
+epoll_ctl(
+    epoll_fd,
+    EPOLL_CTL_MOD,
+    upstream_fd,
+    &read_event
+);
+```
+
+这和 Muduo 中 `TcpConnection::handleWrite()` 对未发送完毕数据的处理思路非常相似。
+
+------
+
+# 五、第三个状态：ReadingHeader
+
+假设上游服务器返回以下内容。
+
+```
+HTTP/1.1 200 OK
+Content-Type: application/octet-stream
+Content-Length: 104857600
+
+<100MB 的补丁数据>
+```
+
+HTTP 响应由两部分组成。
+
+```
+┌───────────────────────────────┐
+│ HTTP/1.1 200 OK               │
+│ Content-Type: ...             │
+│ Content-Length: 104857600     │
+│                               │
+├───────────────────────────────┤
+│                               │
+│          Response Body        │
+│                               │
+│             100 MB            │
+│                               │
+└───────────────────────────────┘
+```
+
+NGINX 必须先解析响应头，才能确定后续处理策略。
+
+例如：
+
+- HTTP 状态码是否成功？
+- 是否需要处理重定向？
+- 是否允许缓存？
+- 响应体长度是多少？
+- 是否使用 Chunked Transfer Encoding？
+- 是否需要切换其他后端？
+
+## 5.1 TCP 没有消息边界
+
+假设上游第一次发送的数据为：
+
+```
+HTTP/1.1 200 OK\r\n
+Content-Len
+```
+
+第二次才收到：
+
+```
+gth: 100\r\n
+\r\n
+Hello World
+```
+
+代理需要不断累积数据，直到解析出完整的响应头。
+
+今天的实验中采用了简化实现。
+
+[upstream_proxy.cpp 第 349 行 (line 349)](D:/my_project/ArchDesign/step2/week-03-nginx/day-018-upstream-proxy/code/upstream_proxy.cpp#L349)
+
+```
+const auto hdr_end =
+    upstream_buf_.find("\r\n\r\n");
+
+if (hdr_end != std::string::npos)
+{
+    auto header =
+        upstream_buf_.substr(0, hdr_end + 4);
+
+    auto body =
+        upstream_buf_.substr(hdr_end + 4);
+
+    // 解析状态码
+    outcome_.http_status = parseStatusCode(header);
+
+    // 解析正文长度
+    expected_content_length_ =
+        parseContentLength(header);
+}
+```
+
+注意，同一次 `recv()` 可能同时收到响应头和部分响应体。
+
+这些已经收到的 Body 数据也需要保留并正确转发。
+
+------
+
+# 六、第四个状态：StreamingBody
+
+假设现在需要下载一个 4 GB 的补丁文件。
+
+难道 NGINX 需要先在内存中申请 4 GB 空间，把补丁完整下载下来，再发送给客户端吗？
+
+显然没有这个必要。
+
+更合理的处理方式是边接收、边转发。
+
+```
+            上游 CDN
+                │
+                │ recv()
+                ▼
+        ┌───────────────┐
+        │ NGINX Buffer  │
+        └───────────────┘
+                │
+                │ send()
+                ▼
+              客户端
+```
+
+简化后的逻辑如下。
+
+```
+char buffer[8192];
+
+ssize_t n = recv(
+    upstream_fd,
+    buffer,
+    sizeof(buffer),
+    0
+);
+
+if (n > 0)
+{
+    sendToDownstream(buffer, n);
+}
+```
+
+这里的 `sendToDownstream()` 还需要处理部分写入、缓冲区和可写事件。
+
+现在又产生了一个问题：
+
+假设 CDN 的下载速度为 100 MB/s，客户端只能接收 1 MB/s，剩余的数据应该如何处理？
+
+这个问题就是我们下一节课 Day 019 要重点学习的内容——**代理缓冲与背压（Backpressure）**。
+
+今天先集中讨论代理状态转换和错误处理。
+
+------
+
+# 七、反向代理中的三种超时
+
+在我们公司 Windows 补丁代理的 `V90_SP3_PATCH2_WIN_IO` 分支中，我重新核对了 8447 端口的配置。
+
+```
+proxy_connect_timeout 60s;
+proxy_send_timeout    500s;
+proxy_read_timeout    500s;
+```
+
+现在你应该能够从状态机角度理解这三个参数。
+
+```
+       Connecting
+           │
+           │ proxy_connect_timeout
+           ▼
+     SendingRequest
+           │
+           │ proxy_send_timeout
+           ▼
+      ReadingHeader
+           │
+           │ proxy_read_timeout
+           ▼
+      StreamingBody
+           │
+           │ proxy_read_timeout
+           ▼
+          Done
+```
+
+| 配置                    | 控制的操作           |
+| ----------------------- | -------------------- |
+| `proxy_connect_timeout` | 与上游服务器建立连接 |
+| `proxy_send_timeout`    | 向上游发送请求       |
+| `proxy_read_timeout`    | 从上游读取响应       |
+
+这里有一个非常容易产生误解的地方。
+
+## 7.1 proxy_read_timeout 是整个下载的最长时间吗？
+
+假设配置为：
+
+```
+proxy_read_timeout 500s;
+```
+
+现在下载一个补丁耗时 30 分钟，会不会因为超过 500 秒而超时？
+
+**只要持续正常读取上游数据，就不会仅仅因为总下载时间超过 500 秒而触发这个超时。**
+
+它控制的是连续两次上游读取操作之间的等待时间。
+
+```
+第 0s       收到数据
+第 100s     收到数据
+第 300s     收到数据
+第 600s     收到数据
+第 900s     收到数据
+第 1200s    收到数据
+```
+
+虽然总耗时已经超过 500 秒，但是相邻读取操作之间没有超过规定时间。
+
+`proxy_send_timeout` 也具有类似的语义。
+
+参考：[NGINX 官方 Proxy 模块文档](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_read_timeout)。
+
+这对于我们的大文件补丁下载场景非常重要。
+
+------
+
+# 八、502 和 504 到底有什么区别？
+
+这是今天必须掌握的一个知识点。
+
+## 8.1 502 Bad Gateway
+
+假设 NGINX 尝试连接一个没有启动的后端服务。
+
+```
+客户端             NGINX             后端
+   │                 │                 │
+   │──── 请求 ──────►│                 │
+   │                 │──── connect ───►│
+   │                 │                 ×
+   │                 │◄── 连接被拒绝 ──│
+   │                 │
+   │◄──── 502 ───────│
+```
+
+可能的原因包括：
+
+- 上游服务没有启动。
+- 上游端口配置错误。
+- 上游返回了无法解析的响应头。
+- 上游在完整返回响应头之前异常断开连接。
+
+在没有其他可用后端、缓存等恢复路径的情况下，NGINX 通常返回 `502 Bad Gateway`。
+
+## 8.2 504 Gateway Timeout
+
+假设上游服务器正常运行，TCP 连接也成功建立了。
+
+但是后端处理业务时卡住了。
+
+```
+客户端             NGINX             后端
+   │                 │                 │
+   │──── 请求 ──────►│                 │
+   │                 │──── 请求 ──────►│
+   │                 │                 │
+   │                 │       数据库查询卡住
+   │                 │                 │
+   │                 │     等待超时    │
+   │                 │                 │
+   │◄──── 504 ───────│                 │
+```
+
+此时会产生 `504 Gateway Timeout`。
+
+另外，建立上游连接超时也可能返回 504。
+
+| 状态码 | 典型含义                       |
+| ------ | ------------------------------ |
+| 500    | 服务器内部处理错误             |
+| 502    | 网关连接上游失败或收到无效响应 |
+| 503    | 服务暂时不可用                 |
+| 504    | 网关等待上游操作超时           |
+
+这些是典型情况，并非所有配置下的唯一映射。例如后端自己也可以返回这些状态码。
+
+------
+
+# 九、如果第一台后端服务器失败了怎么办？
+
+这就涉及 NGINX 的故障转移机制。
+
+## 9.1 proxy_next_upstream
+
+假设我们有三个后端服务器。
+
+```
+upstream backend {
+    server 192.168.1.101:8080;
+    server 192.168.1.102:8080;
+    server 192.168.1.103:8080;
+}
+
+location /api/ {
+    proxy_pass http://backend;
+
+    proxy_next_upstream error timeout;
+    proxy_next_upstream_tries 3;
+}
+```
+
+当第一个后端发生连接错误时，NGINX 可以尝试下一个节点。
+
+```
+                     ┌──► Backend A  × 连接失败
+                     │
+客户端 ──► NGINX ────┼──► Backend B  × 超时
+                     │
+                     └──► Backend C  ✓ 200 OK
+```
+
+客户端最终可能只看到一次成功的响应。
+
+在今天的 C++ 实验中，核心实现位于 [upstream_proxy.cpp 第 251 行 (line 251)](D:/my_project/ArchDesign/step2/week-03-nginx/day-018-upstream-proxy/code/upstream_proxy.cpp#L251)。
+
+```
+bool canRetry(bool is_timeout)
+{
+    if (outcome_.header_sent)
+    {
+        outcome_.retried_after_header_blocked = true;
+        return false;
+    }
+
+    if (next_peer_idx_ >= peers_.size())
+    {
+        return false;
+    }
+
+    return is_timeout
+        ? policy_.retry_on_timeout
+        : policy_.retry_on_error;
+}
+```
+
+这里最重要的是第一行判断。
+
+```
+if (outcome_.header_sent)
+{
+    return false;
+}
+```
+
+为什么响应头已经发送之后，就不能再尝试其他后端了？
+
+这就是今天最重要的架构知识点。
+
+------
+
+# 十、响应头是代理重试的关键边界
+
+假设后端返回了如下响应。
+
+```
+HTTP/1.1 200 OK
+Content-Length: 100
+
+PARTIAL_16_BYTES
+```
+
+上游承诺返回 100 字节，但实际只返回了 16 字节，之后就卡死了。
+
+而且这 16 字节和响应头已经发送给客户端。
+
+```
+客户端             NGINX             Backend A
+   │                 │                   │
+   │                 │◄──── 200 OK ──────│
+   │◄──── 200 OK ────│                   │
+   │                 │                   │
+   │                 │◄──── 16 Bytes ────│
+   │◄──── 16 Bytes ──│                   │
+   │                 │                   │
+   │                 │        上游超时    ×
+```
+
+此时 NGINX 应该怎么办？
+
+## 10.1 能否再发送一个 504？
+
+假设这样做，客户端实际收到的内容将变为：
+
+```
+HTTP/1.1 200 OK
+Content-Length: 100
+
+PARTIAL_16_BYTESHTTP/1.1 504 Gateway Timeout
+```
+
+客户端已经根据第一个响应头进入了读取正文的状态。
+
+后面发送的 `HTTP/1.1 504 Gateway Timeout` 将被当作文件内容的一部分。
+
+如果这是一个 Windows 补丁文件，最终文件内容就会发生损坏。
+
+## 10.2 能否重新连接另一台服务器？
+
+假设此时切换至 Backend B，并重新获取完整文件。
+
+```
+Backend A 返回：
+
+ABCDEFGHIJKLMNOP
+
+Backend B 从头返回：
+
+ABCDEFGHIJKLMNOPQRSTUVWXYZ...
+```
+
+如果直接继续发送给客户端，最终文件将变为：
+
+```
+ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOPQRSTUVWXYZ...
+```
+
+内容重复了。
+
+**这是不是让你想起了我们之前处理的补丁文件大小正确、SHA-1 校验却失败的问题？**
+
+两者的具体根因不同，但都涉及同一个问题——后续获得的数据必须与已经发送的数据在字节位置和内容版本上保持一致。
+
+## 10.3 正确的处理方式
+
+对于普通 HTTP/1.1 代理，已经提交响应后再发生无法恢复的上游错误，通常只能终止当前响应流。
+
+```
+HTTP/1.1 200 OK
+Content-Length: 100
+
+PARTIAL_16_BYTES
+<EOF>
+```
+
+客户端通过实际收到的长度与 `Content-Length` 不一致，发现下载不完整。
+
+之后由客户端决定是否重新发起请求，例如：
+
+```
+Range: bytes=16-
+```
+
+如果需要可靠的断点续传，还需要验证服务器返回的 `206`、`Content-Range` 以及文件版本一致性。
+
+[NGINX 官方文档](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_next_upstream)也明确说明，向客户端发送响应数据之后，就无法通过普通的上游切换机制修复当前响应。
+
+------
+
+# 十一、实际实验验证
+
+我刚刚已经在 WSL 中运行了今天的三个实验。
+
+此外，我还增加了一个临时对照实验，让两个超时场景都拥有一台正常工作的备用服务器。
+
+使用相同的配置：
+
+```
+policy.read_timeout_ms = 150;
+policy.retry_on_timeout = true;
+```
+
+## 实验一：连接被拒绝
+
+```
+status=502
+ended_layer=upstream_connect
+attempts=1
+header_sent=0
+err=Connection refused
+```
+
+增加一个健康的备用服务器之后：
+
+```
+status=200
+attempts=2
+selected=healthy-peer
+```
+
+成功完成故障转移。
+
+## 实验二：响应头发送前超时
+
+后端接受了请求，但是没有返回任何响应头。
+
+没有备用服务器时：
+
+```
+status=504
+ended_layer=upstream_read_header
+header_sent=0
+```
+
+增加备用服务器后，我实际得到：
+
+```
+attempts=2
+backup=1
+ended=completed
+
+HTTP/1.1 200 OK
+Content-Length: 9
+
+backup ok
+```
+
+备用服务器成功接管请求。
+
+## 实验三：响应头发送后超时
+
+第一台服务器发送了 200 响应头和 16 字节正文，之后停止发送数据。
+
+实际结果：
+
+```
+attempts=1
+backup=0
+ended=upstream_read_body
+err=body_read_timeout
+
+HTTP/1.1 200 OK
+Content-Length: 100
+
+PARTIAL_16_BYTES
+```
+
+即使有健康的备用服务器，即使开启了超时重试，NGINX 教学模型依然没有访问备用节点。
+
+汇总如下。
+
+| 故障场景         | 已提交上游响应头 | 有备用节点 | 实验结果             |
+| ---------------- | ---------------- | ---------- | -------------------- |
+| 连接被拒绝       | 否               | 否         | 502                  |
+| 连接被拒绝       | 否               | 是         | 重试成功，200        |
+| 等待响应头超时   | 否               | 否         | 504                  |
+| 等待响应头超时   | 否               | 是         | 重试成功，200        |
+| 传输响应体时超时 | 是               | 是         | 200 + 部分数据 + EOF |
+
+**HTTP 状态码为 200，并不能证明整个文件已经成功下载。**
+
+这个结论对于我们的补丁下载业务尤其重要。
+
+------
+
+# 十二、没有发送响应头，就一定可以重试吗？
+
+也不一定。
+
+我们考虑一个支付接口。
+
+```
+POST /payment
+客户端             NGINX              Backend A
+   │                 │                    │
+   │──── 支付请求 ───►│                    │
+   │                 │──── 支付请求 ─────►│
+   │                 │                    │
+   │                 │                 扣款成功
+   │                 │                    │
+   │                 │           返回响应前崩溃
+   │                 │                    ×
+```
+
+此时 NGINX 尚未向客户端发送响应头。
+
+如果立即重试 Backend B：
+
+```
+Backend A：扣款 100 元
+Backend B：扣款 100 元
+```
+
+用户就可能被重复扣款。
+
+这涉及分布式系统中的一个重要概念。
+
+**幂等性（Idempotency）。**
+
+| 请求方法 | HTTP 语义上是否幂等 |
+| -------- | ------------------- |
+| GET      | 是                  |
+| HEAD     | 是                  |
+| PUT      | 是                  |
+| DELETE   | 是                  |
+| POST     | 通常否              |
+| PATCH    | 通常否              |
+
+真实 NGINX 默认对已经发送到上游的 `POST`、`PATCH`、`LOCK` 等非幂等请求限制自动重试。还需要考虑请求体是否能够重新发送。
+
+因此，完整的重试决策至少需要考虑：
+
+```
+bool canRetry()
+{
+    return !responseCommitted
+        && hasNextPeer
+        && retryPolicyAllows
+        && requestCanReplay
+        && operationSafeToRetry
+        && retryBudgetAvailable;
+}
+```
+
+这段是概念性伪代码。
+
+今天的教学实验只使用 GET 请求，对重试条件进行了简化。
+
+------
+
+# 十三、真实 NGINX 是如何组织这套架构的？
+
+NGINX 内部还有一个非常值得学习的设计，它将通用的代理通信逻辑和具体的应用层协议处理逻辑分开。
+
+```
+              HTTP Phase Engine
+                       │
+                    CONTENT
+                       │
+           ngx_http_proxy_handler
+                       │
+                       ▼
+             Upstream Framework
+          ┌─────────────────────────┐
+          │ 选择后端                 │
+          │ 建立连接                 │
+          │ 非阻塞读写               │
+          │ 超时管理                 │
+          │ 故障转移                 │
+          │ 缓冲管理                 │
+          └────────────┬────────────┘
+                       │
+             协议相关回调函数
+                       │
+         ┌─────────────┼─────────────┐
+         ▼             ▼             ▼
+      HTTP Proxy    FastCGI        uWSGI
+```
+
+在真实的 [ngx_http_proxy_module.c](https://github.com/nginx/nginx/blob/release-1.28.0/src/http/modules/ngx_http_proxy_module.c) 中，可以看到这样的代码。
+
+```
+u->create_request =
+    ngx_http_proxy_create_request;
+
+u->process_header =
+    ngx_http_proxy_process_status_line;
+
+u->finalize_request =
+    ngx_http_proxy_finalize_request;
+```
+
+具体的 HTTP Proxy 模块向通用 Upstream 框架注册自己的协议处理函数。
+
+如果使用现代 C++ 实现，可以设计成：
+
+```
+class UpstreamProtocol
+{
+public:
+    virtual ~UpstreamProtocol() = default;
+
+    virtual void createRequest(Request&) = 0;
+
+    virtual int processHeader(Buffer&) = 0;
+
+    virtual void finalizeRequest() = 0;
+};
+```
+
+然后针对不同协议提供具体实现。
+
+```
+class HttpProxy : public UpstreamProtocol
+{
+    // HTTP 协议处理
+};
+
+class FastCGIProxy : public UpstreamProtocol
+{
+    // FastCGI 协议处理
+};
+```
+
+通用的连接、超时和重试机制就可以复用。
+
+这与我们之前学习的策略模式、回调机制以及依赖倒置原则有很多相通之处。
+
+------
+
+# 十四、如何阅读今天的代码？
+
+今天建议重点阅读 [upstream_proxy.cpp](D:/my_project/ArchDesign/step2/week-03-nginx/day-018-upstream-proxy/code/upstream_proxy.cpp)。
+
+按照下面的顺序阅读。
+
+| 顺序 | 函数                                                         | 重点                    |
+| ---- | ------------------------------------------------------------ | ----------------------- |
+| 1    | [UpstreamState](D:/my_project/ArchDesign/step2/week-03-nginx/day-018-upstream-proxy/code/upstream_proxy.hpp) | 状态、策略、执行结果    |
+| 2    | [execute() (line 129)](D:/my_project/ArchDesign/step2/week-03-nginx/day-018-upstream-proxy/code/upstream_proxy.cpp#L129) | epoll 事件循环          |
+| 3    | [startNextPeer() (line 198)](D:/my_project/ArchDesign/step2/week-03-nginx/day-018-upstream-proxy/code/upstream_proxy.cpp#L198) | 非阻塞连接、选择后端    |
+| 4    | [handleUpstreamEvent() (line 263)](D:/my_project/ArchDesign/step2/week-03-nginx/day-018-upstream-proxy/code/upstream_proxy.cpp#L263) | SO_ERROR、读写状态转换  |
+| 5    | [readUpstreamBytes() (line 317)](D:/my_project/ArchDesign/step2/week-03-nginx/day-018-upstream-proxy/code/upstream_proxy.cpp#L317) | HTTP 响应头与响应体分离 |
+| 6    | [canRetry() (line 251)](D:/my_project/ArchDesign/step2/week-03-nginx/day-018-upstream-proxy/code/upstream_proxy.cpp#L251) | 故障转移条件            |
+| 7    | [handleTimeout() (line 394)](D:/my_project/ArchDesign/step2/week-03-nginx/day-018-upstream-proxy/code/upstream_proxy.cpp#L394) | 不同阶段的超时处理      |
+| 8    | [proxy_scenarios.cpp](D:/my_project/ArchDesign/step2/week-03-nginx/day-018-upstream-proxy/code/proxy_scenarios.cpp) | 三种故障场景验证        |
+
+阅读时注意，课程实验使用独立的 `epoll` 管理单次代理会话，下游使用 `socketpair` 模拟客户端，上游使用真实的回环 TCP 连接。它主要用于展示代理状态机，尚未实现真实 NGINX 的完整并发调度和下游非阻塞缓冲机制。
+
+本次三个课程测试全部通过，额外的故障转移对照实验也已完成，临时构建文件已清理，没有修改仓库源码。
+
+------
+
+# 十五、今天最应该掌握的知识点
+
+| 知识点         | 核心理解                         |
+| -------------- | -------------------------------- |
+| Upstream       | NGINX 作为客户端访问后端服务器   |
+| 非阻塞 connect | `EINPROGRESS` 后等待事件         |
+| SO_ERROR       | 判断异步连接最终是否成功         |
+| 部分写入       | 保存发送偏移量，等待可写事件恢复 |
+| 响应头解析     | TCP 没有消息边界，需要累积解析   |
+| 超时管理       | 区分建连、发送、读取阶段         |
+| 故障转移       | 在满足重试条件时选择其他后端     |
+| header_sent    | 响应提交后的不可逆边界           |
+| 幂等性         | 防止重试造成重复业务操作         |
+
+最后，我想给你留下一个比之前更贴近我们实际项目的问题。
+
+假设现在有以下场景：
+
+```
+微软 CDN
+    │
+    │ 100 MB/s
+    ▼
+NGINX 代理客户端
+    │
+    │ 1 MB/s
+    ▼
+普通 Windows 客户端
+```
+
+NGINX 已经向普通客户端发送了 `200 OK`，并且正在持续下载一个 4 GB 补丁文件。
+
+如果你是这个代理服务器的设计者，你会如何处理上下游之间每秒约 99 MB 的速度差？
+
+- 全部放到内存中？
+- 将多余的数据写入磁盘？
+- 暂停监听上游 Socket 的可读事件？
+- 依赖 TCP 自身的流量控制？
+
+这个问题就是下一节课 NGINX 代理缓冲、临时文件和背压机制的核心。
