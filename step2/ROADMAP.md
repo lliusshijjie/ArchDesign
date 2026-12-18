@@ -8,7 +8,7 @@
 | 02 | [Muduo](https://github.com/chenshuo/muduo/tree/v2.0.2) · C++ | [week-02-muduo](week-02-muduo/00-primer.md) | Linux 多线程 TCP 服务如何分派事件、限制积压并安全清理连接？ |
 | 03 | [NGINX](https://github.com/nginx/nginx) · C | [week-03-nginx](week-03-nginx/00-primer.md) | 长时间运行的代理怎样管理请求、连接和配置？ |
 | 04 | [gRPC](https://github.com/grpc/grpc) · C++ | [week-04-grpc](week-04-grpc/00-primer.md) | 如何把跨进程消息交换封装成有生命周期的调用？ |
-| 05 | [RabbitMQ](https://github.com/rabbitmq/rabbitmq-server) · Erlang | `week-05-rabbitmq` | 发布、存储和消费分别承诺了什么？ |
+| 05 | [RabbitMQ](https://github.com/rabbitmq/rabbitmq-server) · Erlang | [week-05-rabbitmq](week-05-rabbitmq/00-primer.md) | 发布、存储和消费分别承诺了什么？ |
 | 06 | [Envoy](https://github.com/envoyproxy/envoy) · C++ | `week-06-envoy` | 控制面的配置如何安全地改变数据面的转发行为？ |
 | 07 | [Apache Flink](https://github.com/apache/flink) · Java | `week-07-flink` | 无界数据上的计算如何管理时间、状态和恢复？ |
 | 08 | [Fast DDS](https://github.com/eProsima/Fast-DDS) · C++ | `week-08-fast-dds` | 去中心化的实时通信如何发现对端并约束投递成本？ |
@@ -57,23 +57,23 @@
 |---|---|---|---|---|
 | 22 | [Proto 接口与消息成帧](week-04-grpc/day-022-proto-and-framing/README.md) | `proto-and-framing` | 对照消息、长度前缀和 HTTP/2 DATA 帧的边界 | ✅ |
 | 23 | [双向流与 callback reactor](week-04-grpc/day-023-bidi-reactor/README.md) | `bidi-reactor` | 从 `StartRead` 追到 `OnDone` 并标记消息所有权 | ✅ |
-| 24 | 半关闭与最终状态 | `half-close-and-status` | 客户端停止写入后仍读取响应，并检查最终状态 | — |
-| 25 | Deadline 与取消传播 | `deadline-cancellation` | 注入慢下游，观察时间预算和清理发生的时点 | — |
-| 26 | HTTP/2 流量控制 | `stream-flow-control` | 放慢读端，观察写入进度及缓冲限制 | — |
-| 27 | 重试与请求提交边界 | `retry-commit-boundary` | 对照收到响应头前后失败时的重试行为 | — |
-| 28 | **周复盘**：有预算的双向 RPC | `streaming-rpc-lab` | 组合半关闭、流控和 deadline，注入取消与慢读 | — |
+| 24 | [半关闭与最终状态](week-04-grpc/day-024-half-close-and-status/code) | `half-close-and-status` | 客户端停止写入后仍读取响应，并检查最终状态 | ✅ |
+| 25 | [Deadline 与取消传播](week-04-grpc/day-025-deadline-cancellation/code) | `deadline-cancellation` | 注入慢下游，观察时间预算和清理发生的时点 | ✅ |
+| 26 | [HTTP/2 流量控制](week-04-grpc/day-026-stream-flow-control/code) | `stream-flow-control` | 放慢读端，观察写入进度及缓冲限制 | ✅ |
+| 27 | [重试与请求提交边界](week-04-grpc/day-027-retry-commit-boundary/code) | `retry-commit-boundary` | 对照收到响应头前后失败时的重试行为 | ✅ |
+| 28 | [**周复盘**：有预算的双向 RPC](week-04-grpc/day-028-streaming-rpc-lab/code) | `streaming-rpc-lab` | 组合半关闭、流控和 deadline，注入取消与慢读 | ✅ |
 
 ## W5 · RabbitMQ
 
 | Day | 专题 | 主题路径 | 实验或验收问题 | 状态 |
 |---|---|---|---|---|
-| 29 | Exchange、binding 与队列路由 | `exchange-routing` | 对照 direct 和 topic 的命中与未路由消息 | — |
-| 30 | Publisher confirm | `publisher-confirms` | 记录发布、接收确认和连接中断时的事件顺序 | — |
-| 31 | Consumer ACK 与重投 | `consumer-ack-redelivery` | 在处理结果已写入、ACK 尚未发送时断开消费者 | — |
-| 32 | Prefetch 与未确认额度 | `prefetch-and-backpressure` | 改变 prefetch，观察慢消费者的在途上限和分发 | — |
-| 33 | Quorum queue 与副本确认 | `quorum-queue` | 对照 leader 丢失和丢失多数派的行为 | — |
-| 34 | 死信与投递次数限制 | `dead-lettering` | 隔离反复失败的消息，验证正常消息仍可推进 | — |
-| 35 | **周复盘**：可恢复的消息处理链路 | `reliable-delivery-lab` | 同时注入发布端失联和消费端崩溃，校验幂等 | — |
+| 29 | [Exchange、binding 与队列路由](week-05-rabbitmq/day-029-exchange-routing/code) | `exchange-routing` | 对照 direct 和 topic 的命中与未路由消息 | ✅ |
+| 30 | [Publisher confirm](week-05-rabbitmq/day-030-publisher-confirms/code) | `publisher-confirms` | 记录发布、接收确认和连接中断时的事件顺序 | ✅ |
+| 31 | [Consumer ACK 与重投](week-05-rabbitmq/day-031-consumer-ack-redelivery/code) | `consumer-ack-redelivery` | 在处理结果已写入、ACK 尚未发送时断开消费者 | ✅ |
+| 32 | [Prefetch 与未确认额度](week-05-rabbitmq/day-032-prefetch-and-backpressure/code) | `prefetch-and-backpressure` | 改变 prefetch，观察慢消费者的在途上限和分发 | ✅ |
+| 33 | [Quorum queue 与副本确认](week-05-rabbitmq/day-033-quorum-queue/code) | `quorum-queue` | 对照 leader 丢失和丢失多数派的行为 | ✅ |
+| 34 | [死信与投递次数限制](week-05-rabbitmq/day-034-dead-lettering/code) | `dead-lettering` | 隔离反复失败的消息，验证正常消息仍可推进 | ✅ |
+| 35 | [**周复盘**：可恢复的消息处理链路](week-05-rabbitmq/day-035-reliable-delivery-lab/code) | `reliable-delivery-lab` | 同时注入发布端失联和消费端崩溃，校验幂等 | ✅ |
 
 ## W6 · Envoy
 
