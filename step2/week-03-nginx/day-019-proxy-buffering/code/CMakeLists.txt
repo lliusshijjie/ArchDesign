@@ -10,6 +10,7 @@ find_package(Threads REQUIRED)
 add_executable(day019_proxy_buffering
     main.cpp
     temp_spill_file.cpp
+    pipe_runner.cpp
     event_pipe.cpp
     buffering_scenarios.cpp
 )
