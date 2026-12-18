@@ -1,230 +1,1576 @@
----
-day: "19"
-week: 3
-delivered_on: "2026-12-15"
-title: "缓冲、临时文件与慢客户端"
-tool: "NGINX release-1.28.0"
-source:
-  - "src/event/ngx_event_pipe.h: ngx_event_pipe_t, ngx_event_pipe_input_filter_pt, ngx_event_pipe_output_filter_pt"
-  - "src/event/ngx_event_pipe.c: ngx_event_pipe, ngx_event_pipe_read_upstream, ngx_event_pipe_write_to_downstream, ngx_event_pipe_write_chain_to_temp_file"
-  - "src/http/ngx_http_upstream.c: ngx_http_upstream_send_response, ngx_http_upstream_process_upstream"
-patterns:
-  - "把上下游速率失配问题转成有界内存队列 + 懒创建磁盘临时文件的统一 FIFO 管道"
-  - "先泄洪下游写队列再拉上游，用 EAGAIN 驱动只按需开启 EPOLLOUT 避免空转"
-  - "开启临时文件溢写以早释放宝贵的后端 Worker；关闭临时文件则摘除上游 EPOLLIN 反压后端"
-  - "磁盘有未读数据时预留一格暂存缓冲，防止内存峰值突破配置上限或出现溢写-回读死锁"
-prerequisites:
-  - "Week 03 导读"
-  - "Day 11 非阻塞发送、写缓冲与背压"
-  - "Day 18 Upstream 连接和代理状态机"
-estimated_minutes: 105
-primary_language: "C++20"
-environment: "Linux / WSL2"
----
+# NGINX 第五课：缓冲、临时文件与慢客户端
 
-# Day 19 · 缓冲、临时文件与慢客户端
+今天进入 [Day 019 · Proxy Buffering](D:/my_project/ArchDesign/step2/week-03-nginx/day-019-proxy-buffering/README.md)。
 
-> 后端上游吐出 256 KiB 响应只需 1 毫秒，但一个走弱网的慢客户端可能要用几百毫秒甚至几十秒才能读完：如果无限在内存里囤积响应体，几个并发慢客户端就能把 Worker 拖至 OOM；如果死卡内存上限又不准落盘，上游后端就会被背压拖死在慢连接上；NGINX 的 `ngx_event_pipe` 用**有界内存缓冲 + 按需临时文件溢写 + 反压摘除上游可读事件**在三者之间划出了清晰可控的边界。
+前面四节课，我们已经学习了这些内容。
 
-## 0. 工程问题与运行前预测
+| 课程       | 核心知识            | 解决的问题                         |
+| ---------- | ------------------- | ---------------------------------- |
+| 第一课     | Master + Worker     | 如何管理进程、平滑重载             |
+| 第二课     | Phase Engine        | 如何组织请求的处理流程             |
+| 第三课     | Memory Pool         | 如何高效管理请求生命周期内的内存   |
+| 第四课     | Upstream            | 如何异步地与后端服务器通信         |
+| **第五课** | **Proxy Buffering** | **如何解决上下游速度不匹配的问题** |
 
-反向代理作为中间人连接了“局域网高带宽的后端微服务”与“公网带宽抖动剧烈的终端客户”，缓冲策略一旦设计失衡，线上立刻暴出三类故障：
+这一课恰好能够回答你上一节课最后提出的问题——大量处于异步等待状态的连接，究竟会不会消耗大量内存？
 
-1. **无上限内存队列拖垮整机 RSS**：每次从后端 `recv()` 成功就往 `std::deque` 追加数据，100 个慢下载客户端就能在 Worker 内存里堆积数 GB 响应体直到 OOM Kill；
-2. **禁止落盘却没停读上游 / 或允许落盘却破坏字节顺序**：当内存到达上限后若既停不住后端读，或者把后到的区块落盘却又抢先把内存尾端的新区块发给客户端，下载文件直接出现字节错位甚至哈希损坏；
-3. **写完之前永远开启 `EPOLLOUT` 空转 + 请求结束漏删临时文件**：`epoll_wait` 在没有待发数据时疯狂水平触发，同时 `/tmp` 在几次发布后被遗忘的溢出文件塞满磁盘。
+而且这一课的知识对于你们 Windows 客户端的补丁下载优化功能非常有参考价值。
 
-今天固定 **256 KiB** 上游响应数据与 FNV-1a 64 位校验和，**改变下游读取速度和缓冲上限**，回答四个核心问题：
+------
 
-1. 当下游快速读取时，缓冲管道是否能做到全程不碰磁盘（零临时文件）并把峰值内存压在设定上限以内？
-2. 当下游刻意放慢（初始停顿 + 每 8 KiB 休眠）、内存缓冲又被锁死在 16 KiB 时，代理如何把超过内存配额的数据安全溢写进 `/tmp` 临时文件，同时让后端上游在 1–2ms 内早早读完退出？
-3. 在磁盘有未读旧字节、内存又有刚读入新字节的交替过程里，怎么保证**严格 FIFO 字节顺序**，且峰值内存绝不超过 16 KiB 上限？
-4. 若把 `max_temp_file_size` 设为 `0`（禁用临时文件），同一批慢下游会怎样把背压顺着 `EventPipe` 反传到上游，让上游可读事件反复暂停（`up_pauses > 0`）并拖慢上游退出时刻？
+# 一、引入问题
 
-### 运行前预测
+假设我们现在正在下载一个 Windows 补丁。
 
-- **预测 1（快客户端零落盘）**：在下游无停顿、RAM 上限 32 KiB 条件下，`temp_created=0`、`temp_written=0`、`up_pauses=0`，`up_ms` 与 `down_ms` 都在个位数毫秒同步完成。
-- **预测 2（慢客户端 + 开启临时文件：早放后端）**：下游触发 `EAGAIN` 后，16 KiB RAM 迅速占满，旧数据从 `mem_queue_` 头部按 FIFO 溢写进 `/tmp/day019-spill-*`；上游不被阻塞（`up_pauses=0`）并在数毫秒内率先结束，而下游慢悠悠从磁盘+内存按序读完 262,144 字节（哈希精确相等），完成后临时文件被自动关闭并 `unlink`。
-- **预测 3（慢客户端 + 禁用临时文件：反压后端）**：设 `max_temp_file_size = 0` 后，`temp_created=0`、`temp_written=0`，一旦 RAM 逼近 16 KiB，`EventPipe` 摘除 `upstream_fd` 的 `EPOLLIN`（`up_pauses > 0`），直至下游腾出空间才恢复监听；此时 `upstream_done_ms` 被拉长到与慢下游接近，但全局内存峰值依旧严格锁在 `<= 16384` 字节。
-
-## 1. 架构设计：内存队列 + 临时文件的严格 FIFO 流水线
-
-`PipeRunner` 在单条 `epoll` 主循环中始终优先调度“写下游腾空间 -> 读上游防溢出 -> 按需启停 `EPOLLOUT`/`EPOLLIN`”：
-
-```mermaid
-flowchart TD
-    D[下游 socket 可写 EPOLLOUT] --> W[writeToDownstream 优先泄洪]
-    W --> L1{in_flight_out_ 非空?}
-    L1 -->|是| S[send 给下游，发完清空间]
-    L1 -->|否| L2{temp_file 有未读字节?}
-    L2 -->|是| R1[pread 到 staging 缓冲发送]
-    L2 -->|否| R2[从 mem_queue_ 头部弹出下一块发送]
-
-    U[上游 socket 可读 EPOLLIN] --> B{"mem_queue_ + buf_size > 允许上限?"}
-    B -->|未超限| RC[recv 并追加到 mem_queue_ 尾部]
-    B -->|超限| T{"max_temp_file_size > 0 且磁盘未满?"}
-    T -->|是| SP[将 mem_queue_.front 按序 pwrite 进 temp_file 尾部]
-    SP --> B
-    T -->|否| P[摘除 upstream_fd EPOLLIN，记录一次反压暂停]
+```
+          CDN 服务器
+              │
+              │ 100 MB/s
+              ▼
+        ┌───────────┐
+        │   NGINX   │
+        └───────────┘
+              │
+              │ 1 MB/s
+              ▼
+          Client
 ```
 
-关键资源与顺序不变量的维护边界：
+假设补丁大小为 4 GB，按十进制计算。
 
-| 组件 / 状态 | 数据角色与流向定位 | 修改时机 | 核心不变量 |
-|---|---|---|---|
-| `in_flight_out_` | 最老的待发送字节窗口 | 优先续写至 `in_flight_off_ == size()` 后清空 | 在所有未发字节中永远处于最前端，任何时候先发送完它 |
-| `TempSpillFile`（`/tmp/day019-spill-*`） | 溢出的**中段老字节** | 仅首次溢写时 `mkstemp` 懒创建，从 `mem_queue_.front()` 尾追加 `pwrite` | 比 `mem_queue_` 现存块更老、比 `in_flight_out_` 更新；析构时强制 `close + unlink` |
-| `mem_queue_` | 最新从上游读入的内存块双端队列 | 从 `upstream_fd_` 读入尾插；向下游发送或向磁盘溢写均只从头部弹出 | `mem_queue_bytes_ + in_flight_out_.size() <= max_mem_bytes_` 恒成立；磁盘有未读数据时额外给 `in_flight` 预留 `buf_size` 避免死锁 |
-| `upstream_paused_` / `downstream_want_write_` | `epoll` 事件开关与背压阀门 | RAM 满且无法落盘时摘除上游 `EPOLLIN`；队列或磁盘非空时挂上下游 `EPOLLOUT` | 下游无待发数据时绝不挂 `EPOLLOUT` 防 CPU 空转；上下游空间腾出后立刻恢复 `EPOLLIN` |
+- CDN 发送整个文件只需要 40 秒。
+- 客户端接收整个文件需要 4000 秒。
 
-## 2. 上游 NGINX 源码走读（`release-1.28.0`）
+那么，多出来的数据应该放在哪里？
 
-对应关系集中于以下两个上游核心文件（及 `http_upstream` 入口）：
+假设 NGINX 一直按照上游的速度读取数据，忽略网络协议开销。
 
-1. **Event Pipe 核心机制与头文件**：[`src/event/ngx_event_pipe.h`](https://github.com/nginx/nginx/blob/release-1.28.0/src/event/ngx_event_pipe.h) 与 [`src/event/ngx_event_pipe.c`](https://github.com/nginx/nginx/blob/release-1.28.0/src/event/ngx_event_pipe.c)
-   - `ngx_event_pipe_t` 定义了核心缓冲链表：`in`（待输出到下游的缓冲链）、`out`（刚从临时文件预读或待写的链）、`busy`（已交给过滤器链但尚未写完的缓冲区）和 `free_raw_bufs`（可复用的内存池空闲块），通过 `bufs.num` 和 `bufs.size`（对应 `proxy_buffers`）以及 `busy_size`（`proxy_busy_buffers_size`）限制进程态内存天花板。
-   - `ngx_event_pipe(ngx_event_pipe_t *p, ngx_int_t do_write)` 采用与本实验完全一致的对称循环：只要 `do_write` 为真，先调 `ngx_event_pipe_write_to_downstream()` 把下游积压写出去并释放内存块到 `free_raw_bufs`，接着再调 `ngx_event_pipe_read_upstream()` 接收新字节。
-   - 当下游卡在 `NGX_AGAIN`（`downstream->write->ready == 0`）且所有 `allocated` 内存块耗尽时：`ngx_event_pipe_read_upstream()` 会尝试调 `ngx_event_pipe_write_chain_to_temp_file()` 把已经收满的缓冲链落入 `p->temp_file` 腾出空闲内存；若配置禁用临时文件或达到 `max_temp_file_size`，上游不再分配新内存，只等待下游释放（设置 `upstream_blocked` 并通过反压暂停继续读上游）。
-2. **HTTP 代理与 `proxy_buffering` 配置接管**：[`src/http/ngx_http_upstream.c`](https://github.com/nginx/nginx/blob/release-1.28.0/src/http/ngx_http_upstream.c)
-   - `ngx_http_upstream_send_response()` 判断是否开启 `u->buffering`（默认开启，可通过 `proxy_buffering off` 或响应头 `X-Accel-Buffering: no` 动态关闭）：开启缓冲时构建 `ngx_event_pipe_t` 并挂上 `ngx_http_upstream_process_upstream()` 处理读事件；关闭缓冲时则退化为单缓冲区透传模式（`ngx_http_upstream_process_non_buffered_upstream()`），读到多少写多少并直接依赖下游背压卡住上游速率。
+| 时间 | 已从 CDN 读取 | 已发送给客户端 | 积压数据 |
+| ---- | ------------- | -------------- | -------- |
+| 1s   | 100 MB        | 1 MB           | 99 MB    |
+| 5s   | 500 MB        | 5 MB           | 495 MB   |
+| 10s  | 1000 MB       | 10 MB          | 990 MB   |
+| 20s  | 2000 MB       | 20 MB          | 1980 MB  |
+| 40s  | 4000 MB       | 40 MB          | 3960 MB  |
 
-### 同步核对上游符号的检索命令
+如果全部保存在内存中，仅仅一个请求就可能积压接近 4 GB 的数据。
 
-```bash
-rg -n "ngx_event_pipe\(|ngx_event_pipe_read_upstream|ngx_event_pipe_write_to_downstream|ngx_event_pipe_write_chain_to_temp_file" \
-  src/event/ngx_event_pipe.c
-rg -n "ngx_http_upstream_send_response|ngx_http_upstream_process_upstream|proxy_max_temp_file_size" \
-  src/http/ngx_http_upstream.c
+假如有 100 个这样的请求呢？
+
+接近 396 GB！
+
+这时候，即使你的 NGINX 采用单线程、非阻塞 IO、epoll，也无法解决这个问题。
+
+**异步 IO 解决了线程等待的问题，但没有解决数据积压的问题。**
+
+这是今天首先需要建立的认识。
+
+------
+
+# 二、假如让你设计这个代理服务器
+
+我们可以考虑三种方案。
+
+## 2.1 方案一：无限制地使用内存
+
+用 C++ 实现一个最简单的生产者消费者模型。
+
 ```
+std::deque<Buffer> queue;
 
-### 可迁移的 5 项工程手法
+void onUpstreamReadable()
+{
+    Buffer buf = recvFromUpstream();
 
-1. **“先排下游、再拉上游”的事件调度顺序**：只要下游可写，优先发送存量、归还缓冲块，能极大概率避开不必要的磁盘溢写。
-2. **用 `EPOLLIN` 摘除/恢复做无锁跨边界背压**：单线程内无需条件变量或自旋锁，靠操作红黑树上事件掩码就能零成本告诉内核暂停接收远端 TCP/Unix 流，进而依靠 TCP 滑动窗口自动反压对端发送速率。
-3. **懒创建 + RAII 清场保证正常路径零磁盘 I/O**：99% 健康客户端根本不触发 `mkstemp`/`open`，只有真遇到持续慢客户端才会开出临时文件，且路径绑定句柄生命周期防止漏盘。
-4. **预留 1 个回读 staging 槽位杜绝有限配额死锁**：当同时支持“有限内存”和“有限临时文件”时，绝对不能允许 `mem_queue` 把 100% 内存吃完后再去分配 `readNext` 的读取内存，必须提前留出一个块配额（`max_mem_bytes - buf_size`）。
-5. **只在需要写时订阅 `EPOLLOUT`**：数据彻底发空后立刻用 `EPOLL_CTL_MOD` 退订 `EPOLLOUT`，是水平触发 `epoll` 下避免 CPU 100% 空转的铁律。
+    queue.push_back(std::move(buf));
+}
 
-### 不适用边界（反例）
+void onDownstreamWritable()
+{
+    sendToClient(queue.front());
 
-- **Server-Sent Events (SSE) / LLM 逐 Token 流式输出**：若流式响应每次只输出几个字节或依赖实时首字节刷新，大块缓冲甚至等待凑满缓冲再发会让前端卡顿几秒钟才突然吐出整段；这类接口必须关闭缓冲（`proxy_buffering off` / `X-Accel-Buffering: no`）配合 `flush`。
-- **本地 SSD/IOPS 极度敏感的高吞吐媒体代理**：把大量慢视频下载溢写到容器本地盘可能打满磁盘 IOPS 并反噬同宿主机上的数据库进程；这类服务更适合适当限制 `proxy_max_temp_file_size 0` 让背压由更上层负载均衡或客户端限速承担。
-
-## 3. 故障定位表与 PR 评审练习
-
-### 第一断点定位表
-
-| 故障现象 | 第一断点检查点 | 常见根因 | 修复方向 |
-|---|---|---|---|
-| 开启临时文件后，慢客户端下载到的压缩包总是校验失败（哈希不匹配） | `PipeRunner::trySpillOneFrontChunk()` 与 `loadNextOutChunk()` | 把新收到的块从 `mem_queue_` 尾部溢写到磁盘，或者先读 `mem_queue_` 再读 `temp_file_`，导致前段和后段字节倒挂 | 必须只从 `mem_queue_.front()` 弹出溢写到 `temp_file_` 尾部，输出时严格 `in_flight -> temp_file -> mem_queue` |
-| 关闭临时文件后，遇到慢客户端代理反而挂死停滞，甚至最后 `epoll_wait` 超时 | `PipeRunner::maybeResumeUpstream()` | 只挂起了 `upstream_paused_ = true`，在 `writeToDownstream()` 排出空间后忘记重新 `EPOLL_CTL_MOD` 挂回 `EPOLLIN` | 每次写循环尝试或 `epoll` 尾声调 `maybeResumeUpstream()` 检查配额重开 `EPOLLIN` |
-| 传输空闲或慢下载在等待上游，单核 CPU 瞬间飙升到 100% | `PipeRunner::syncDownstreamWriteInterest()` | 初始化直接给 `downstream_fd_` 一直挂上 `EPOLLOUT`，即使没有待写数据也每轮立刻返回就绪 | 动态比对 `want_write` 状态变化，仅在队列/磁盘有待发字节时注册 `EPOLLOUT` |
-| 在限定小临时文件上限的场景下偶发内存超标或卡死 | `PipeRunner::canReadMoreUpstream()` | 在磁盘仍有未读字节时仍允许 `mem_queue` 吃满 `max_mem_bytes_`，回读磁盘时再申缓冲区就突破了上限 | 当 `spill_file_.unreadBytes() > 0` 时预留 `buf_size` 给 `in_flight_out_` |
-
-### PR 变更评审练习
-
-假设同事在重构 `PipeRunner::loadNextOutChunk()` 时，为了“避免磁盘 `pread` 拖慢内存里已有数据的发送”，写了下面这段“优化”代码：
-
-```cpp
-bool PipeRunner::loadNextOutChunk() {
-    if (!in_flight_out_.empty()) {
-        return true;
-    }
-    if (!mem_queue_.empty()) {
-        in_flight_out_ = std::move(mem_queue_.front());
-        mem_queue_bytes_ -= in_flight_out_.size();
-        mem_queue_.pop_front();
-        return true;
-    }
-    if (spill_file_.unreadBytes() > 0) {
-        // 先发内存，等内存空了再发临时文件
-        ...
-    }
-    return false;
+    queue.pop_front();
 }
 ```
 
-请指出这段优化为什么是一场灾难：
-- **评审结论（Must Request Changes）**：一旦 `mem_queue_` 先前触发了溢出，**先进入系统的数据位于 `spill_file_`，后进入的数据留在 `mem_queue_` 尾部**。若优先发 `mem_queue_`，后到的数据会插队到早该先发的旧数据前面写给客户端（如果上游还在不断吐新数据，旧数据还会被无限饿死），在 HTTP 流上表现为**文件正文字节乱序损坏**，本实验的 FNV-1a 校验会在几毫秒内直接报错失败。
+这里暂时忽略部分写入等细节。
 
-## 4. C++20 实验与实时验证
-
-实验源码位于 [code/](code/)，零第三方库依赖：
-
-- [CMakeLists.txt](code/CMakeLists.txt)：Linux 平台检查、链接 `Threads::Threads` 并配置 3 组 CTest 用例；
-- [temp_spill_file.hpp](code/temp_spill_file.hpp) / [temp_spill_file.cpp](code/temp_spill_file.cpp)：按需懒创建 `/tmp/day019-spill-*` 临时文件、`pwrite`/`pread` 双游标读写及析构 `close + unlink` 清理；
-- [event_pipe.hpp](code/event_pipe.hpp) / [event_pipe.cpp](code/event_pipe.cpp)：非阻塞 `epoll` 双端缓冲管道，统一控制 RAM 天花板、FIFO 临时文件溢写、有界预留回读、摘除 `EPOLLIN` 背压以及按需开关 `EPOLLOUT`；
-- [buffering_scenarios.hpp](code/buffering_scenarios.hpp) / [buffering_scenarios.cpp](code/buffering_scenarios.cpp) / [main.cpp](code/main.cpp)：固定 256 KiB 确定性载荷 + FNV-1a 64 位端到端校验，对照三组读速与缓冲配置。
-
-### 在 Linux 或 WSL2 构建并运行测试
-
-```bash
-(
-  set -euo pipefail
-  build=$(mktemp -d /tmp/day019-build-XXXXXX)
-  trap 'rm -rf -- "$build"' EXIT
-  cmake -S step2/week-03-nginx/day-019-proxy-buffering/code -B "$build"
-  cmake --build "$build" --parallel 4
-  (cd "$build" && ctest --output-on-failure -V)
-)
+```
+生产者                         消费者
+ CDN                           Client
+  │                              ▲
+  │      ┌─────────────────┐     │
+  └─────►│ A B C D E F G H │─────┘
+100MB/s  └─────────────────┘   1MB/s
+               内存队列
 ```
 
-### 实测输出（WSL2 Ubuntu 20.04 / Linux 6.6.87 / GCC 9.4.0 / CMake 3.16.3）
+生产速度远大于消费速度，队列持续增长。
 
-在 WSL2 Ubuntu 20.04（`g++ 9.4.0`、`cmake 3.16.3`、`-Wall -Wextra`）下零警告编过并运行全部 3 项 CTest，实测输出如下：
+最终很可能 OOM。
 
-```text
-1: === Scenario 1: fast_downstream_in_memory ===
-1: [fast in-memory] ok=1 bytes=262144 peak_mem=16128 temp_written=0 temp_created=0 up_pauses=0 up_ms=1 down_ms=1
-1: PASS: Scenario 1 verified fast downstream transfers zero disk spill within RAM cap.
-1/3 Test #1: day019_fast_downstream_in_memory ..............   Passed    0.01 sec
+你学习 Muduo 时应该也接触过类似的问题，`TcpConnection` 中的 `outputBuffer_` 同样可能因为对端消费速度过慢而持续增长。
 
-2: === Scenario 2: slow_downstream_temp_spill ===
-2: [slow temp-spill] ok=1 bytes=262144 peak_mem=16256 temp_written=241920 temp_unlinked=1 down_eagain=90 up_pauses=0 up_ms=1 down_ms=169
-2: PASS: Scenario 2 verified bounded RAM, FIFO temp spill, early upstream close, and cleanup.
-2/3 Test #2: day019_slow_downstream_temp_spill .............   Passed    0.17 sec
+这也是 Muduo 提供 `HighWaterMarkCallback` 的原因之一。
 
-3: === Scenario 3: slow_downstream_no_temp_backpressure ===
-3: [slow no-temp backpressure] ok=1 bytes=262144 peak_mem=16128 temp_written=0 down_eagain=74 up_pauses=29 up_ms=121 down_ms=129
-3: PASS: Scenario 3 verified backpressure pauses upstream EPOLLIN under strict RAM cap without disk.
-3/3 Test #3: day019_slow_downstream_no_temp_backpressure ...   Passed    0.13 sec
+------
 
-100% tests passed, 0 tests failed out of 3
+## 2.2 方案二：限制内存，暂停上游读取
+
+我们规定每个请求最多使用 32 KiB 的响应体缓冲空间。
+
+```
+void onUpstreamReadable()
+{
+    if (bufferFull())
+    {
+        disableUpstreamReading();
+        return;
+    }
+
+    readFromUpstream();
+}
 ```
 
-对照运行结果与运行前预测（三组完全同一份 `262,144` 字节载荷且 FNV-1a 校验全部匹配）：
-- **Scenario 1（快读无落盘）**：下游与上游均在 `1ms` 结束，`peak_mem=16128 <= 32768`，`temp_created=0`、`up_pauses=0`。
-- **Scenario 2（慢读开启落盘）**：面对 `90` 次下游 `EAGAIN`，RAM 严格守在 `16256 <= 16384`；`241,920` 字节被按序溢写进临时文件并在结束后自动清理（`temp_unlinked=1`）；最重要的是**上游 `up_ms=1` 即全部读完释放后端**，而下游在 `169ms` 才慢速吸收完毕。
-- **Scenario 3（慢读禁用落盘）**：同样 `16384` 内存天花板（实测 `peak_mem=16128`）、同样遇到 `74` 次下游 `EAGAIN` 且禁止落盘（`temp_written=0`）时，背压把上游 `EPOLLIN` 暂停了 `29` 次，上游被迫陪着慢客户端一直拖到 `121ms` 才写完收尾。
+当内存满了，就暂停读取。
 
-*(注：本实验已完整验证于 WSL2 Linux x86_64 环境，未在原生 macOS `kqueue` 或 Windows 下编译运行。)*
+```
+       CDN
+        │
+        │ 暂停读取
+        ×
+        │
+┌─────────────────┐
+│ A B C D E F G H │  32 KiB，已满
+└─────────────────┘
+        │
+        ▼
+      Client
+```
 
-## 5. 迁移检查表
+等客户端消费了一部分数据后，再恢复读取。
 
-- **接口与生命周期**：内存队列与磁盘临时文件之间是否建立了严格的 FIFO 次序与有界内存配额？请求任何异常或超时结束时，临时文件是否无条件执行了 `close + unlink`？
-- **测试覆盖**：是否固定同一份带校验和的载荷，分别验证了“快读零磁盘”、“慢读溢出释放上游”与“禁磁盘时暂停上游拉取（背压）”三组指标对比？
-- **可观测性**：指标能否区分 `peak_mem_bytes`、`temp_bytes_written`、`downstream_eagain_count`、`upstream_read_pauses` 以及上下游各自的耗时分位 (`up_ms` vs `down_ms`)？
+```
+void onDownstreamWritable()
+{
+    writeToClient();
 
-## 6. 练习与自测
+    if (hasFreeBuffer())
+    {
+        enableUpstreamReading();
+    }
+}
+```
 
-- **基础题**：把 Scenario 2 中的 `max_mem_buffers` 从 `4`（16 KiB）分别调大到 `16`（64 KiB）和 `64`（256 KiB）并重跑测试，观察 `temp_bytes_written` 的下降幅度，直到 `64` 缓冲（等于整个响应长度）时验证临时文件重新归零。
-- **进阶题**：在 `EventPipe` 中加入一个“有限磁盘配额后退化为反压”的组合场景：保持 `max_mem_buffers = 4`（16 KiB），把 `max_temp_file_size` 设为 `64 KiB`（65536 字节），验证 256 KiB 慢下载如何先溢写满 64 KiB 磁盘、紧接着自动触发 `upstream_read_pauses > 0` 把剩下的 176 KiB 靠 `EPOLLIN` 背压平滑传递完毕（同时校验和与内存峰值依然不超标）。
-- **挑战题**：参考 NGINX `proxy_buffering off` 路径，给 `PipeConfig` 增加 `bool buffering = false` 模式：去掉 `mem_queue_` 多块囤积与 `TempSpillFile`，只保留单一 `buf_size` 搬运槽位，对比相同慢下游下对每个字节端到端交付延迟与上游阻塞程度的变化。
+这个设计解决了内存无限增长的问题。
 
-<details>
-<summary>自测题与答案（点击展开）</summary>
+但是，它又引入了一个问题。
 
-1. **为什么同样服务慢客户端，`max_temp_file_size = 512 KiB` 能让 `up_ms=1` 就释放后端，而 `max_temp_file_size = 0` 会把 `up_ms` 拖到 `121ms`？生产架构上各适用什么场景？**
-   > 当允许临时文件落盘时，代理用自己的廉价本地磁盘缓冲替昂贵的上游应用 Worker（比如 Python/PHP/JVM 进程、或占着数据库连接池的微服务）迅速接下了全部 256 KiB 响应，上游后端 1ms 就能立刻归还线程池服务下个用户；而禁用临时文件时，代理必须关闭 `EPOLLIN` 反压上游，把慢客户耗时“透传”给上游保持住它的连接和内存。常规 Web 后端保护应开启适量缓冲与合理临时文件上限；只有对实时流式推送或磁盘完全不可写的无状态边缘节点才关闭缓冲。
-2. **本实验里如果在 `epoll` 事件循环中先调 `readFromUpstream()` 再调 `writeToDownstream()`，在临界配额附近会发生什么？**
-   > 每轮都要等到下游先排空至少一帧腾出空间，才能拉上游。如果一上来 `upstream` 和 `downstream` 同时就绪而内存刚好踩在边界上，先拉上游会提前多触发一次不必要的溢写或 `upstream_paused` 切换，然后才发现下游原本能立刻写出 4 KiB 腾空槽位。先排下游再拉上游是降低抖动和减少不必要磁盘读写的经典顺序。
-3. **为什么不直接把刚来的数据直接追加到 `TempSpillFile`，而一定要从 `mem_queue_.front()` 拿最老的数据去落盘？**
-   > 为了保住单一顺序流。假定 `in_flight_out_` 之外已经存在未送达内存队列 `mem_queue_ = [C1, C2, C3, C4]`，此时 `C5` 刚到达：若把 `C5` 落盘，随后当更多块也落盘时，你就得记录到底是哪些片在内存、哪些片在磁盘才能交错拼回顺序；而永远把**队列头部最老块 `[C1]`** 往 `temp_file_` 尾部倒出，就能恒定保持“已切分出来的最老连续前段在磁盘，最新连续尾段在内存”，无论发生多少次溢写和发送，字节永远单调不乱序。
+原本 CDN 可能只需要 40 秒便能够完成数据发送，现在可能要维持这条连接接近 4000 秒。
 
-</details>
+如果上游是一个传统的同步 Web 服务器，那么它可能需要一直占用线程、连接等资源。
 
-## 7. 模式卡片与下节预告
+这种现象在计算机领域有一个非常重要的名字。
 
-- **模式名称**：Bounded Memory Queue with FIFO Disk Spill & Backpressure Valve（带按序磁盘溢写与背压阀门的有界缓冲管道）
-- **核心不变量**：`in_flight_out_ -> TempSpillFile -> mem_queue_` 严格单调保序；全局内存占用死守配额上限；磁盘可用时吸纳慢客户端保护上游，磁盘关闭/满额时摘除 `EPOLLIN` 传递背压。
-- **下节预告 · Day 20**：[响应过滤器链](../../ROADMAP.md#w3--nginx)——数据有了缓冲与出口后，进入响应写回前端的最后一公里，比较 Header Filter 与 Body Filter 两条逆序/顺序链表在改写响应头（`Content-Length` vs 分块）和切分流式数据块上的协同规则。
+**Backpressure（背压，也叫反压）。**
+
+稍后我们会深入讲解。
+
+------
+
+## 2.3 方案三：内存不足时使用磁盘
+
+既然内存比较昂贵，那么能不能借用磁盘空间？
+
+```
+                CDN
+                 │
+                 ▼
+          ┌─────────────┐
+          │  内存缓冲区  │
+          └─────────────┘
+            │         │
+       空间不足        │
+            ▼         │
+      ┌──────────┐    │
+      │ 临时文件  │    │
+      └──────────┘    │
+            │         │
+            └────┬────┘
+                 ▼
+               Client
+```
+
+这样，NGINX 可以较快地将 CDN 中的数据接收下来，随后慢慢发送给客户端。
+
+当然，磁盘也不能无限使用。
+
+因此，NGINX 将后两种方案结合起来，并根据当前资源和下游状态决定如何处理。
+
+```
+                 收到上游数据
+                      │
+                      ▼
+               内存是否有空间？
+                 │         │
+                有         无
+                 │         │
+                 ▼         ▼
+             内存缓冲    尝试向下游发送
+                           │
+                      仍然没有空间
+                           │
+                           ▼
+                    能否写临时文件？
+                      │        │
+                     能        不能
+                      │        │
+                      ▼        ▼
+                   写入磁盘   暂停读取
+                              上游数据
+```
+
+这就是今天最核心的设计。
+
+**有界内存缓冲 + 临时文件 + 背压。**
+
+------
+
+# 三、NGINX 如何配置这些缓冲区？
+
+先看一个真实的 NGINX 配置示例。
+
+```
+location /download/ {
+    proxy_pass http://backend;
+
+    proxy_buffering on;
+
+    proxy_buffer_size 4k;
+
+    proxy_buffers 8 4k;
+
+    proxy_busy_buffers_size 8k;
+
+    proxy_temp_file_write_size 16k;
+
+    proxy_max_temp_file_size 1024m;
+}
+```
+
+这几个参数非常值得理解。
+
+## 3.1 proxy_buffering
+
+```
+proxy_buffering on;
+```
+
+开启代理响应缓冲，默认开启。
+
+开启后，NGINX 可以尽可能快地读取上游响应，在内存和临时文件允许的范围内，将上游读取速度与下游发送速度解耦。
+
+注意，开启缓冲也可以边接收边发送，无须等待整个响应接收完成。
+
+------
+
+## 3.2 proxy_buffer_size
+
+```
+proxy_buffer_size 4k;
+```
+
+用于接收上游响应的第一部分，通常包含 HTTP 响应头。
+
+例如：
+
+```
+HTTP/1.1 200 OK
+Content-Length: 4294967296
+Content-Type: application/octet-stream
+Content-Disposition: attachment
+```
+
+如果上游响应头过大，超过这个缓冲区，可能会遇到如下错误。
+
+```
+upstream sent too big header
+```
+
+------
+
+## 3.3 proxy_buffers
+
+```
+proxy_buffers 8 4k;
+```
+
+表示一个代理请求可以使用 8 个大小为 4 KiB 的缓冲区。
+
+```
+┌────┬────┬────┬────┬────┬────┬────┬────┐
+│ 4K │ 4K │ 4K │ 4K │ 4K │ 4K │ 4K │ 4K │
+└────┴────┴────┴────┴────┴────┴────┴────┘
+
+                 32 KiB
+```
+
+这些缓冲区可以按需分配和重复利用。
+
+现在我们可以进一步回答你上一节课提出的内存问题。
+
+假设所有活跃代理请求都使用满这组缓冲区。
+
+| 并发代理请求数 | 仅这组缓冲区占用 |
+| -------------- | ---------------- |
+| 100            | 3.125 MiB        |
+| 1,000          | 31.25 MiB        |
+| 10,000         | 312.5 MiB        |
+| 100,000        | 约 3.05 GiB      |
+
+而且还没有计算以下资源。
+
+- 请求内存池
+- HTTP 请求头与响应头
+- 上下游连接对象
+- TCP 内核收发缓冲区
+- SSL/TLS 相关内存
+- 其他模块的上下文
+
+所以你之前的判断是正确的。
+
+**高并发情况下，NGINX 仍然可能消耗大量内存。它的优势在于能够控制每个请求的资源开销。**
+
+------
+
+## 3.4 proxy_busy_buffers_size
+
+```
+proxy_busy_buffers_size 8k;
+```
+
+这个参数稍微有点难理解。
+
+假设现在有 8 个缓冲区，每个 4 KiB。
+
+```
+┌────┬────┬────┬────┬────┬────┬────┬────┐
+│ A  │ B  │ C  │ D  │ E  │ F  │ G  │ H  │
+└────┴────┴────┴────┴────┴────┴────┴────┘
+ └───────┘ └────────────────────────────┘
+  正在发送        其余缓冲区
+    8 KiB
+```
+
+在上游响应还没有完全读取完毕时，该参数限制正在向客户端发送的 busy 缓冲区总大小。
+
+其余缓冲区可以继续参与上游读取、临时文件写入等操作。
+
+这里的 8 KiB 属于已有缓冲区的使用限制，无须额外再加 8 KiB。
+
+------
+
+## 3.5 proxy_max_temp_file_size
+
+```
+proxy_max_temp_file_size 1024m;
+```
+
+限制普通代理响应可以使用的临时文件大小，默认值为 1024 MiB。
+
+如果设置为：
+
+```
+proxy_max_temp_file_size 0;
+```
+
+就禁止普通代理响应溢写到临时文件。
+
+此时内存缓冲耗尽，下游又无法继续接收数据，就需要向上游施加背压。
+
+另外，`proxy_temp_file_write_size` 用于限制单次向临时文件写入的数据量。
+
+有一个与你们补丁项目特别相关的细节，**`proxy_max_temp_file_size` 的限制不适用于需要缓存到磁盘或通过 `proxy_store` 存储的响应。**
+
+以上配置可以对照 [NGINX 官方 proxy 模块文档](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)。
+
+------
+
+# 四、NGINX 源码中如何实现？
+
+这一节我们开始进入源码。
+
+NGINX 中负责这套缓冲机制的核心结构叫作：
+
+```
+ngx_event_pipe_t
+```
+
+源码位置：
+
+- [ngx_event_pipe.h](https://github.com/nginx/nginx/blob/release-1.28.0/src/event/ngx_event_pipe.h)
+- [ngx_event_pipe.c](https://github.com/nginx/nginx/blob/release-1.28.0/src/event/ngx_event_pipe.c)
+- [ngx_http_upstream.c](https://github.com/nginx/nginx/blob/release-1.28.0/src/http/ngx_http_upstream.c)
+
+这里的 `pipe` 表示数据传输管道的抽象，与第一课中讲解 IPC 时涉及的操作系统管道是两个概念。
+
+## 4.1 核心数据结构
+
+我们将真实结构体简化一下，只保留当前需要关注的字段。
+
+```
+struct EventPipe
+{
+    Connection* upstream;
+    Connection* downstream;
+
+    Chain* free_raw_bufs;
+
+    Chain* in;
+    Chain* out;
+    Chain* busy;
+    Chain* free;
+
+    BufferConfig bufs;
+
+    size_t busy_size;
+
+    TempFile* temp_file;
+    size_t max_temp_file_size;
+
+    bool upstream_blocked;
+    bool upstream_eof;
+};
+```
+
+其中最重要的是几条链表。
+
+| 字段            | 作用                                       |
+| --------------- | ------------------------------------------ |
+| `upstream`      | 与后端服务器建立的连接                     |
+| `downstream`    | 与客户端建立的连接                         |
+| `free_raw_bufs` | 可以重新用于接收上游数据的原始缓冲区       |
+| `in`            | 已经接收、等待处理或输出的数据             |
+| `out`           | 等待输出的数据链，可以引用临时文件中的数据 |
+| `busy`          | 已交给输出过滤器、尚未完全消费的数据       |
+| `free`          | 可以复用的链节点及相关缓冲结构             |
+| `temp_file`     | 临时文件                                   |
+| `upstream_eof`  | 上游是否已经读完                           |
+
+你可以看出，NGINX 大量使用链表来管理缓冲区。
+
+------
+
+## 4.2 为什么使用链表？
+
+假如让我们用 C++ 实现，可能会想到：
+
+```
+std::vector<char> buffer;
+```
+
+当不断接收数据时：
+
+```
+buffer.insert(
+    buffer.end(),
+    data,
+    data + len
+);
+```
+
+如果空间不足，可能发生扩容和数据搬运。
+
+而且当队头的数据已经发送完毕时，直接删除前面的数据也可能产生移动开销。
+
+NGINX 使用类似下面的结构。
+
+```
+struct Buffer
+{
+    char* start;
+    char* end;
+
+    char* pos;
+    char* last;
+};
+
+struct Chain
+{
+    Buffer* buf;
+
+    Chain* next;
+};
+```
+
+形成：
+
+```
+ Chain A       Chain B       Chain C
+┌────────┐    ┌────────┐    ┌────────┐
+│  buf   │───►│  buf   │───►│  buf   │──► NULL
+└───┬────┘    └───┬────┘    └───┬────┘
+    │             │             │
+    ▼             ▼             ▼
+┌────────┐    ┌────────┐    ┌────────┐
+│  4 KiB │    │  4 KiB │    │  4 KiB │
+└────────┘    └────────┘    └────────┘
+```
+
+在不同处理阶段，可以通过改变链表之间的关系、移动指针来管理数据。
+
+一个缓冲区发送完成后，可以重新拿来接收新数据。
+
+这就和第三课讲解的内存池联系起来了。
+
+**内存池负责申请与统一释放内存，缓冲区链表负责在请求生命周期内反复利用这些内存。**
+
+这两个机制结合起来，就可以避免处理大文件期间不断地申请内存。
+
+------
+
+# 五、缓冲区内的四个指针
+
+这是 NGINX 源码中非常经典的设计，你以后阅读其他网络框架也经常能看到。
+
+```
+struct Buffer
+{
+    char* start;
+    char* pos;
+    char* last;
+    char* end;
+};
+```
+
+假设现在申请了一个 4096 字节的缓冲区。
+
+## 第一步：刚申请完成
+
+```
+start
+pos
+last                                  end
+  ↓                                    ↓
+  ┌────────────────────────────────────┐
+  │              空闲空间               │
+  └────────────────────────────────────┘
+```
+
+## 第二步：从上游读取了 3000 字节
+
+```
+start
+pos                         last       end
+  ↓                           ↓         ↓
+  ┌───────────────────────────┬─────────┐
+  │        有效数据            │ 空闲空间 │
+  └───────────────────────────┴─────────┘
+            3000 B              1096 B
+```
+
+此时：
+
+```
+last += 3000;
+```
+
+## 第三步：向客户端发送了 1000 字节
+
+```
+start       pos              last       end
+  ↓          ↓                 ↓         ↓
+  ┌──────────┬─────────────────┬─────────┐
+  │ 已发送    │    待发送数据    │ 空闲空间 │
+  └──────────┴─────────────────┴─────────┘
+     1000 B         2000 B        1096 B
+```
+
+此时只需要：
+
+```
+pos += 1000;
+```
+
+整个过程不需要移动剩余的 2000 字节。
+
+通过指针相减，便可以获得当前状态。
+
+```
+// 缓冲区总容量
+capacity = end - start;
+
+// 当前待发送的数据量
+readable = last - pos;
+
+// 尾部剩余可写空间
+writable = end - last;
+```
+
+## 第四步：所有数据发送完毕
+
+```
+if (pos == last)
+{
+    pos = start;
+    last = start;
+}
+```
+
+在确认没有其他使用者引用这些数据之后，缓冲区就可以重新使用。
+
+这个设计是不是很熟悉？
+
+Muduo 中 `Buffer` 的设计与其非常相似。
+
+| NGINX        | Muduo                      |
+| ------------ | -------------------------- |
+| `start`      | `begin()`                  |
+| `pos`        | `readerIndex_` 对应的位置  |
+| `last`       | `writerIndex_` 对应的位置  |
+| `end`        | `begin() + buffer_.size()` |
+| `last - pos` | `readableBytes()`          |
+| `end - last` | `writableBytes()`          |
+
+Muduo 使用下标，NGINX 使用指针，两者的基本思想一致。
+
+------
+
+# 六、NGINX 如何实现背压？
+
+**这是我认为本节课最重要的知识点。**
+
+我们在第二课已经学习过，Worker 通过 epoll 监听网络事件。
+
+对于一个反向代理请求，实际上存在两条连接。
+
+```
+  Client                NGINX                 Backend
+     │                    │                      │
+     │◄──── TCP 连接1 ────►│◄──── TCP 连接2 ─────►│
+     │                    │                      │
+                   downstream_fd           upstream_fd
+```
+
+从响应数据传输的角度看，NGINX 主要关注两个事件。
+
+| 事件                       | 含义                     |
+| -------------------------- | ------------------------ |
+| `upstream_fd + EPOLLIN`    | 后端有数据可以读取       |
+| `downstream_fd + EPOLLOUT` | 可以尝试向客户端发送数据 |
+
+假设现在客户端消费速度非常慢。
+
+## 6.1 第一步：下游发送缓冲区满了
+
+Worker 调用：
+
+```
+ssize_t n = send(
+    downstream_fd,
+    data,
+    len,
+    0
+);
+```
+
+返回：
+
+```
+n == -1
+errno == EAGAIN
+```
+
+说明当前下游 Socket 发送缓冲区没有足够的可用空间。
+
+此时 Worker 保存发送进度，等待后续可写事件。
+
+Worker 仍然可以继续处理其他连接。
+
+------
+
+## 6.2 第二步：用户态缓冲区逐渐耗尽
+
+```
+      Backend
+         │
+         ▼
+┌─────────────────────┐
+│ A B C D E F G H     │  用户态缓冲区已满
+└─────────────────────┘
+         │
+         ▼
+┌─────────────────────┐
+│ Socket Send Buffer  │  内核发送缓冲区已满
+└─────────────────────┘
+         │
+         ▼
+      Client
+```
+
+如果此时临时文件也无法继续写入，NGINX 就需要暂停读取上游。
+
+我们课程中的 C++ 实验采用以下方式。
+
+```
+epollOp(
+    EPOLL_CTL_MOD,
+    upstream_fd_,
+    EPOLLRDHUP
+);
+```
+
+原本监听：
+
+```
+EPOLLIN | EPOLLRDHUP
+```
+
+现在只保留：
+
+```
+EPOLLRDHUP
+```
+
+暂时取消对上游可读事件的关注。
+
+真实 NGINX 的事件管理更加复杂，主要通过缓冲区状态和事件处理流程控制是否继续读取，不一定每次直接摘除 `EPOLLIN`。
+
+------
+
+## 6.3 第三步：NGINX 不读取，上游为什么就会变慢？
+
+你可能会有这样的疑问。
+
+> NGINX 只是不调用 recv 了，CDN 怎么知道自己应该减慢发送速度？
+
+这就涉及 TCP 的流量控制机制了。
+
+```
+        CDN
+         │
+         │ 持续发送
+         ▼
+┌──────────────────────┐
+│ NGINX 内核接收缓冲区  │
+└──────────────────────┘
+         │
+         │ recv() 已暂停
+         ×
+         │
+      NGINX Worker
+```
+
+当 NGINX 不再调用 `recv()` 时，上游连接对应的内核接收缓冲区会逐渐被填满。
+
+TCP 接收方通告给发送方的接收窗口 `rwnd` 也会逐渐减小。
+
+```
+rwnd = 64 KiB
+       ↓
+rwnd = 32 KiB
+       ↓
+rwnd = 16 KiB
+       ↓
+rwnd = 0
+```
+
+这里是简化示意。
+
+当接收窗口变成零时，发送方将暂停正常的数据发送，并保留窗口探测等机制。
+
+继续积压后，CDN 自己的发送缓冲区也可能被填满。
+
+如果 CDN 使用非阻塞 Socket，那么它的 `send()` 同样可能返回 `EAGAIN`。
+
+整个压力传递过程如下。
+
+```
+客户端消费慢
+      ↓
+NGINX 下游发送缓冲区满
+      ↓
+NGINX 用户态缓冲区满
+      ↓
+NGINX 暂停读取上游
+      ↓
+NGINX 上游接收缓冲区满
+      ↓
+TCP 接收窗口缩小
+      ↓
+CDN 发送速度下降
+```
+
+**这就是背压从消费者向生产者传递的完整过程。**
+
+其中，NGINX 的应用层缓冲策略与 TCP 的流量控制机制共同发挥作用。
+
+参考 [RFC 9293 · TCP](https://www.rfc-editor.org/rfc/rfc9293.html)。
+
+------
+
+## 6.4 第四步：恢复读取
+
+当客户端重新开始消费数据后：
+
+```
+客户端读取数据
+      ↓
+下游 Socket 恢复可写
+      ↓
+EPOLLOUT
+      ↓
+Worker 发送积压数据
+      ↓
+用户态缓冲区重新出现空间
+      ↓
+恢复上游读取
+```
+
+课程实验对应的代码：
+
+```
+void maybeResumeUpstream()
+{
+    if (upstream_paused_ && !upstream_eof_)
+    {
+        if (canReadMoreUpstream())
+        {
+            upstream_paused_ = false;
+
+            epollOp(
+                EPOLL_CTL_MOD,
+                upstream_fd_,
+                EPOLLIN | EPOLLRDHUP
+            );
+        }
+    }
+}
+```
+
+源码位置：[event_pipe.cpp 第 286 行附近 (line 286)](D:/my_project/ArchDesign/step2/week-03-nginx/day-019-proxy-buffering/code/event_pipe.cpp#L286)。
+
+这个机制在很多软件中都能见到，例如消息队列、线程池、数据库连接池和网络框架。
+
+本质上都是通过限制资源的使用，使得生产者感知消费者的处理能力。
+
+------
+
+# 七、临时文件如何保证数据顺序？
+
+这里有一个非常有意思的算法设计。
+
+假设上游按照顺序发送了 8 个数据块。
+
+```
+A → B → C → D → E → F → G → H
+```
+
+我们的内存缓冲区只能容纳 4 个数据块。
+
+假设客户端此时暂时无法接收数据。
+
+## 7.1 收到前四个数据块
+
+```
+内存队列
+
+┌───┬───┬───┬───┐
+│ A │ B │ C │ D │
+└───┴───┴───┴───┘
+
+临时文件
+
+空
+```
+
+此时内存已满。
+
+------
+
+## 7.2 即将接收 E
+
+我们可以把最老的数据 A 写入临时文件。
+
+```
+临时文件
+┌───┐
+│ A │
+└───┘
+
+内存队列
+┌───┬───┬───┬───┐
+│ B │ C │ D │ E │
+└───┴───┴───┴───┘
+```
+
+------
+
+## 7.3 继续接收 F、G、H
+
+最终可以形成下面的逻辑布局。
+
+```
+临时文件
+┌───┬───┬───┬───┐
+│ A │ B │ C │ D │
+└───┴───┴───┴───┘
+
+内存队列
+┌───┬───┬───┬───┐
+│ E │ F │ G │ H │
+└───┴───┴───┴───┘
+```
+
+那么恢复发送时，就非常简单了。
+
+```
+先发送临时文件中的数据
+
+A → B → C → D
+
+再发送内存中的数据
+
+E → F → G → H
+```
+
+注意，这里为了说明顺序，暂时省略了课程代码中为磁盘回读预留的缓冲区。
+
+这种设计维护了一个非常重要的不变量。
+
+**临时文件中尚未发送的数据，永远早于内存队列中的数据。**
+
+因此，无须给每个块维护复杂的全局顺序索引。
+
+这也是为什么课程代码选择：
+
+```
+mem_queue_.front();
+```
+
+将最老的数据写入临时文件。
+
+------
+
+## 7.4 如果一个数据块只发送了一半呢？
+
+假设 A 的大小为 4096 字节。
+
+但是调用 `send()` 时只成功发送了 1000 字节。
+
+```
+A
+┌──────────┬──────────────────────┐
+│ 已发送    │       尚未发送        │
+└──────────┴──────────────────────┘
+   1000 B           3096 B
+```
+
+此时绝对不能开始发送 B。
+
+因此，课程代码中额外维护了两个变量。
+
+```
+std::vector<char> in_flight_out_;
+
+std::size_t in_flight_off_;
+```
+
+分别保存当前正在发送的数据块，以及已发送的偏移量。
+
+最终的发送优先级如下。
+
+```
+第一优先级
+in_flight_out_
+当前尚未发送完毕的数据块
+          │
+          ▼
+第二优先级
+TempSpillFile
+临时文件中尚未读取的数据
+          │
+          ▼
+第三优先级
+mem_queue_
+内存队列中的新数据
+```
+
+对应源码：[loadNextOutChunk() (line 220)](D:/my_project/ArchDesign/step2/week-03-nginx/day-019-proxy-buffering/code/event_pipe.cpp#L220)。
+
+这是课程 C++ 模型保证 FIFO 的核心。
+
+真实 NGINX 则利用 `ngx_chain_t`、`ngx_buf_t` 以及文件偏移量等组织待发送数据，能够直接让缓冲区描述文件中的某一段数据，不局限于课程中的 `pread()` 回读方式。
+
+------
+
+# 八、阅读我们第五课的实验代码
+
+现在进入本地工程。
+
+[day-019-proxy-buffering/code](D:/my_project/ArchDesign/step2/week-03-nginx/day-019-proxy-buffering/code)
+
+推荐按照下面的顺序阅读。
+
+| 文件                                                         | 作用                       |
+| ------------------------------------------------------------ | -------------------------- |
+| [event_pipe.hpp](D:/my_project/ArchDesign/step2/week-03-nginx/day-019-proxy-buffering/code/event_pipe.hpp) | 缓冲配置和统计信息         |
+| [event_pipe.cpp](D:/my_project/ArchDesign/step2/week-03-nginx/day-019-proxy-buffering/code/event_pipe.cpp) | 核心事件循环、缓冲区、背压 |
+| [temp_spill_file.hpp](D:/my_project/ArchDesign/step2/week-03-nginx/day-019-proxy-buffering/code/temp_spill_file.hpp) | 临时文件抽象               |
+| [temp_spill_file.cpp](D:/my_project/ArchDesign/step2/week-03-nginx/day-019-proxy-buffering/code/temp_spill_file.cpp) | 临时文件读写与清理         |
+| [buffering_scenarios.cpp](D:/my_project/ArchDesign/step2/week-03-nginx/day-019-proxy-buffering/code/buffering_scenarios.cpp) | 三种测试场景               |
+
+## 8.1 配置结构
+
+```
+struct PipeConfig {
+    std::size_t buf_size = 4096;
+    std::size_t max_mem_buffers = 4;
+    std::size_t max_temp_file_size = 512 * 1024;
+};
+```
+
+这里设置了三个限制。
+
+```
+单个缓冲区大小      4 KiB
+
+最大缓冲区数量      4
+
+内存缓冲预算        16 KiB
+
+临时文件上限        512 KiB
+```
+
+------
+
+## 8.2 Event Loop 的执行顺序
+
+重点阅读 [event_pipe.cpp 第 68 行附近 (line 68)](D:/my_project/ArchDesign/step2/week-03-nginx/day-019-proxy-buffering/code/event_pipe.cpp#L68)。
+
+我将其简化为下面的代码。
+
+```
+while (!done_)
+{
+    auto events = epoll_wait(...);
+
+    // 1. 优先处理下游写事件
+    for (auto& event : events)
+    {
+        if (isDownstreamWritable(event))
+        {
+            writeToDownstream();
+        }
+    }
+
+    // 2. 处理上游读事件
+    for (auto& event : events)
+    {
+        if (isUpstreamReadable(event))
+        {
+            readFromUpstream();
+        }
+    }
+
+    // 3. 尝试发送刚收到的数据
+    writeToDownstream();
+
+    // 4. 检查是否可以恢复读取
+    maybeResumeUpstream();
+
+    // 5. 更新 EPOLLOUT 监听状态
+    syncDownstreamWriteInterest();
+
+    // 6. 判断请求是否完成
+    checkCompletion();
+}
+```
+
+这里有一个值得思考的细节。
+
+**为什么优先处理下游写事件？**
+
+假设当前内存已经占用了 16 KiB，恰好达到上限，同时收到两个事件。
+
+```
+upstream_fd    EPOLLIN
+downstream_fd  EPOLLOUT
+```
+
+如果先读取上游：
+
+```
+发现内存已满
+     ↓
+写入临时文件 4 KiB
+     ↓
+读取新数据 4 KiB
+     ↓
+发送下游数据
+```
+
+如果先处理下游：
+
+```
+发送下游数据 4 KiB
+     ↓
+腾出 4 KiB 内存
+     ↓
+读取新数据 4 KiB
+```
+
+第二种顺序可能直接避免一次磁盘写入。
+
+真实 NGINX 的 `ngx_event_pipe()` 同样会在 `do_write` 成立时优先尝试向下游输出数据。
+
+这个处理顺序本身就是一种优化。
+
+------
+
+## 8.3 内存不足时的处理
+
+重点阅读 [readFromUpstream() (line 179)](D:/my_project/ArchDesign/step2/week-03-nginx/day-019-proxy-buffering/code/event_pipe.cpp#L179)。
+
+```
+while (!canReadMoreUpstream())
+{
+    if (!trySpillOneFrontChunk())
+    {
+        upstream_paused_ = true;
+
+        ++upstream_pauses_;
+
+        epollOp(
+            EPOLL_CTL_MOD,
+            upstream_fd_,
+            EPOLLRDHUP
+        );
+
+        return;
+    }
+}
+```
+
+逻辑非常清晰。
+
+```
+还有内存空间吗？
+       │
+       否
+       ▼
+尝试将最老的数据写入临时文件
+       │
+  ┌────┴────┐
+ 成功       失败
+  │          │
+  ▼          ▼
+重新检查    暂停读取上游
+内存空间
+```
+
+这几行代码就是本节课的核心实现之一。
+
+------
+
+## 8.4 为什么要预留一个缓冲区？
+
+课程中还有一个很巧妙的函数。
+
+```
+std::size_t maxQueueBytesAllowed() const
+{
+    if (spill_file_.unreadBytes() > 0)
+    {
+        return max_mem_bytes_ - cfg_.buf_size;
+    }
+
+    return max_mem_bytes_;
+}
+```
+
+假设我们只有 16 KiB 内存预算。
+
+现在磁盘中还有未发送的数据。
+
+```
+磁盘
+[A][B][C][D]
+
+内存
+[E][F][G][H]
+```
+
+按照 FIFO 规则，下一个应该发送的是 A。
+
+但是需要先将 A 从磁盘中读取到内存。
+
+此时内存已经满了，该怎么办？
+
+如果再申请一个 4 KiB 的缓冲区，内存使用便会变成 20 KiB，超过既定预算。
+
+因此，课程模型提前预留一个缓冲区。
+
+```
+磁盘
+[A][B][C][D]
+
+内存
+[E][F][G][预留]
+```
+
+当需要发送 A 时：
+
+```
+内存
+[E][F][G][A]
+```
+
+A 发送完毕，再复用这个位置读取 B。
+
+这样即使磁盘中存在大量积压数据，课程模型统计的有效缓冲数据也能控制在 16 KiB 以内。
+
+这属于非常典型的资源预留设计。
+
+------
+
+# 九、实际运行实验
+
+我刚刚在你的 WSL Ubuntu 环境下重新编译并运行了第五课的代码，还额外执行了讲义中的进阶实验。
+
+整个实验使用：
+
+- C++20
+- Linux epoll
+- 两组 `AF_UNIX socketpair`
+- 一个模拟上游的生产者线程
+- 一个模拟客户端的消费者线程
+- 一个执行 EventPipe 的事件循环
+- 256 KiB 固定响应数据
+- FNV-1a 64 位哈希校验
+
+这里使用真实的非阻塞 Socket 来模拟上下游，TCP 窗口变化属于前面讲解的实际网络环境机制。
+
+## 9.1 慢客户端对比实验
+
+保持内存预算为 16 KiB，改变临时文件大小。
+
+下面是本次额外对照实验的实际结果。
+
+| 指标             | 允许 512 KiB 临时文件 | 允许 64 KiB 临时文件 | 禁止临时文件 |
+| ---------------- | --------------------- | -------------------- | ------------ |
+| 响应数据         | 256 KiB               | 256 KiB              | 256 KiB      |
+| 缓冲数据峰值     | 16,384 B              | 16,384 B             | 16,128 B     |
+| 临时文件写入量   | 241,920 B             | 64,448 B             | 0 B          |
+| 上游暂停次数     | 0                     | 22                   | 29           |
+| 上游读取完成时间 | 2.94 ms               | 143.99 ms            | 132.53 ms    |
+| 下游写入完成时间 | 183.22 ms             | 148.77 ms            | 141.54 ms    |
+| 数据校验         | 通过                  | 通过                 | 通过         |
+
+实验时间会受到线程调度影响，重点观察上下游完成时间的差距和暂停次数。
+
+### 场景一：允许充分使用临时文件
+
+```
+上游  █  2.94ms
+
+下游  ███████████████████████████████  183.22ms
+```
+
+上游的全部数据在约 3 ms 时已经被代理读取完成。
+
+剩下的时间，代理独自负责向慢客户端发送数据。
+
+上游连接可以提前释放。
+
+### 场景二：只允许使用 64 KiB 临时文件
+
+```
+上游  ████████████████████████  143.99ms
+
+下游  █████████████████████████ 148.77ms
+```
+
+代理先使用临时文件缓冲一部分数据。
+
+当剩余磁盘额度容纳不下下一个完整数据块后，开始向上游施加背压。
+
+期间暂停了 22 次上游读取。
+
+这也验证了临时文件和背压能够同时发挥作用。
+
+### 场景三：禁止使用临时文件
+
+```
+上游  ██████████████████████   132.53ms
+
+下游  ████████████████████████ 141.54ms
+```
+
+由于只有 16 KiB 内存缓冲，上游与下游的完成时间非常接近。
+
+客户端的消费速度直接影响了代理读取上游的速度。
+
+**允许临时文件的主要收益是提前释放上游资源，并不能突破客户端自身的下载速度限制。**
+
+另外，实验中的内存峰值只统计内存队列和当前发送块的有效数据，不能直接等同于整个进程的 RSS。
+
+## 9.2 实验中发现的一个问题
+
+本次运行还发现课程代码中有一个值得注意的问题。
+
+原有三个 CTest 测试中，两个慢客户端测试通过，快速客户端测试未通过。
+
+快速客户端测试预期全程不产生临时文件，但我额外重复运行了 30 次快速客户端场景。
+
+- 19 次没有产生临时文件。
+- 11 次产生了临时文件。
+- 30 次数据校验和内存预算检查均正常。
+
+原因在于，即使消费者没有主动休眠，线程调度也可能让生产者短时间内快于消费者。而当前教学代码会在一次上游读取循环中持续读取，直到遇到 `EAGAIN` 或资源限制。
+
+因此，快速客户端也可能出现短暂的数据积压。
+
+这说明课程中“快客户端一定零落盘”的测试假设过于严格。本次只进行了实验验证，没有修改你的仓库代码。
+
+------
+
+# 十、proxy_buffering off 与禁止临时文件的区别
+
+这也是实际项目中非常容易混淆的两个配置。
+
+## 配置一
+
+```
+proxy_buffering on;
+
+proxy_buffers 8 4k;
+
+proxy_max_temp_file_size 0;
+```
+
+仍然允许使用多块内存缓冲区。
+
+```
+Backend
+   │
+   ▼
+[A][B][C][D][E][F][G][H]
+   │
+   ▼
+Client
+```
+
+普通代理响应不能溢写到临时文件。
+
+------
+
+## 配置二
+
+```
+proxy_buffering off;
+```
+
+NGINX 会尽快地将收到的数据传递给客户端，使用规模较小的接收缓冲来完成传输。
+
+```
+Backend
+   │
+   ▼
+[Buffer]
+   │
+   ▼
+Client
+```
+
+这种模式更加适合强调实时性的流式响应。
+
+例如：
+
+- ChatGPT 逐字返回的 SSE 响应
+- 实时日志推送
+- 流式接口
+- 实时进度通知
+
+假如一个 AI 服务每隔几十毫秒生成一小段文本，代理缓冲可能导致这些内容积累到一定程度才一起到达客户端。
+
+此时关闭响应缓冲通常更合适。
+
+| 对比项             | 开启缓冲并允许临时文件 | 开启缓冲并禁止临时文件 | 关闭缓冲             |
+| ------------------ | ---------------------- | ---------------------- | -------------------- |
+| 多块内存缓冲       | 支持                   | 支持                   | 不走常规多块缓冲路径 |
+| 普通响应临时文件   | 支持                   | 禁止                   | 不使用               |
+| 上下游速度解耦能力 | 较强                   | 有限                   | 较弱                 |
+| 流式响应实时性     | 取决于缓冲与刷新       | 取决于缓冲与刷新       | 通常较好             |
+| 常见场景           | 大响应、普通代理       | 限制磁盘 IO            | SSE、实时推送        |
+
+------
+
+# 十一、联系你们 Windows 补丁优化项目
+
+我又核对了一下你们 BASE 仓库中现有的 `upstream/V90_SP3_PATCH2_HUALI_HOTFIX` 分支配置。当前本地没有找到完全同名的 `upstream/V90_SP3_PATCH2_HUALI` 引用。
+
+对应文件是 [nginx.conf (line 127)](D:/work/TRUSTONE_PUBLIC/ATOM_REPO/TRUSTONE_BASE/aisgltx/nginx/conf/nginx.conf#L127)。
+
+你们的补丁下载代理中存在以下配置。
+
+```
+location /client_mananger/patch/patch_files/ {
+    slice             10m;
+
+    proxy_cache       cache_patch_files;
+
+    proxy_cache_key   $uri$is_args$args$slice_range;
+
+    proxy_set_header  Range $slice_range;
+
+    proxy_cache_valid 206 30d;
+
+    proxy_cache_lock  on;
+
+    proxy_cache_lock_timeout 5m;
+}
+```
+
+现在你应该能够进一步理解这个设计。
+
+这里涉及三个不同层次的机制。
+
+## 11.1 Buffering —— 解决传输速度差异
+
+```
+CDN
+ │
+ ▼
+NGINX 内存缓冲
+ │
+ ▼
+补丁下载客户端
+```
+
+负责解决 CDN 和客户端下载速度不一致的问题。
+
+## 11.2 Slice —— 解决大文件分片问题
+
+```
+slice 10m;
+```
+
+假设有一个 100 MiB 的补丁。
+
+```
+┌────┬────┬────┬────┬────┬────┬────┬────┬────┬────┐
+│ 10 │ 10 │ 10 │ 10 │ 10 │ 10 │ 10 │ 10 │ 10 │ 10 │
+└────┴────┴────┴────┴────┴────┴────┴────┴────┴────┘
+                       MiB
+```
+
+NGINX 可以通过 HTTP Range 请求分片获取数据，并对各个分片分别缓存。
+
+这里的 `10m` 表示分片大小，并不意味着每个请求必须申请 10 MiB 内存。
+
+具体机制可以参考 [NGINX Slice 模块](https://nginx.org/en/docs/http/ngx_http_slice_module.html)。
+
+## 11.3 Cache —— 解决重复下载问题
+
+```
+proxy_cache cache_patch_files;
+
+proxy_cache_valid 206 30d;
+```
+
+如果之前已经成功缓存了某个补丁分片，后续符合条件的请求便可以直接使用缓存。
+
+```
+第一次下载
+
+Client ──► NGINX ──► CDN
+              │
+              ▼
+           本地缓存
+
+
+再次下载且缓存命中
+
+Client ──► NGINX
+              │
+              ▼
+           本地缓存
+```
+
+这里尤其要区分临时文件与缓存文件。
+
+| 对比项             | 临时文件 Temp File         | 缓存文件 Cache         |
+| ------------------ | -------------------------- | ---------------------- |
+| 主要目的           | 解决上下游速度差异         | 避免重复获取数据       |
+| 生命周期           | 通常随当前请求结束而清理   | 可以跨请求长期存在     |
+| 能否被其他请求复用 | 通常不能                   | 可以                   |
+| 主要配置           | `proxy_max_temp_file_size` | `proxy_cache`          |
+| 典型应用           | 慢客户端下载               | 补丁、安装包、静态资源 |
+
+你们实际使用了分片缓存，因此开头那个 4 GB 文件一次性从 CDN 读取的例子属于简化模型，实际补丁下载还会受到分片请求和缓存命中情况的影响。
+
+------
+
+# 十二、总结
+
+我们可以把前几节课的知识串联到一起。
+
+```
+                 Master
+                    │
+                    ▼
+                 Worker
+                    │
+                    ▼
+                Event Loop
+                    │
+                    ▼
+              HTTP Phase Engine
+                    │
+             Request Memory Pool
+                    │
+                    ▼
+                 Upstream
+                    │
+                    ▼
+              ngx_event_pipe
+                    │
+          ┌─────────┼─────────┐
+          ▼         ▼         ▼
+       内存缓冲   临时文件     背压
+          │         │         │
+          └─────────┼─────────┘
+                    ▼
+                  Client
+```
+
+第五课希望你真正掌握以下五个知识点。
+
+1. **异步 IO 解决线程等待问题，有界缓冲解决数据积压问题。**
+2. **通过缓冲区复用，降低频繁申请和释放内存的开销。**
+3. **通过临时文件，利用磁盘空间换取上游资源的提前释放。**
+4. **通过背压机制，让生产者感知消费者的处理能力。**
+5. **通过 FIFO 不变量，保证内存与磁盘交替存储时的数据顺序。**
+
+其中第四点尤其值得掌握，它是你以后学习 Kafka、Redis、RPC 框架以及各种高并发系统时都会遇到的设计思想。
+
+------
+
+最后，留给你一个我认为非常值得思考的问题。
+
+前面几节课我们一直在强调，NGINX Worker 通常使用单线程事件循环，任何耗时的阻塞操作都可能影响整个 Worker 上的其他连接。
+
+但是今天我们又引入了磁盘临时文件。
+
+```
+pwrite(fd, buffer, size, offset);
+
+pread(fd, buffer, size, offset);
+```
+
+**磁盘 IO 本身也可能阻塞，尤其是在磁盘负载非常高的时候。那么 NGINX 将数据写入临时文件，岂不是又有可能阻塞整个 Worker？**
+
+即使给普通磁盘文件设置 `O_NONBLOCK`，它能够像非阻塞 Socket 一样配合 epoll 工作吗？
+
+这个问题非常值得你结合前面学习的 Reactor 模型思考一下。
