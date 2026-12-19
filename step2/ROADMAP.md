@@ -9,7 +9,7 @@
 | 03 | [NGINX](https://github.com/nginx/nginx) · C | [week-03-nginx](week-03-nginx/00-primer.md) | 长时间运行的代理怎样管理请求、连接和配置？ |
 | 04 | [gRPC](https://github.com/grpc/grpc) · C++ | [week-04-grpc](week-04-grpc/00-primer.md) | 如何把跨进程消息交换封装成有生命周期的调用？ |
 | 05 | [RabbitMQ](https://github.com/rabbitmq/rabbitmq-server) · Erlang | [week-05-rabbitmq](week-05-rabbitmq/00-primer.md) | 发布、存储和消费分别承诺了什么？ |
-| 06 | [Envoy](https://github.com/envoyproxy/envoy) · C++ | `week-06-envoy` | 控制面的配置如何安全地改变数据面的转发行为？ |
+| 06 | [Envoy](https://github.com/envoyproxy/envoy) · C++ | [week-06-envoy](week-06-envoy/00-primer.md) | 控制面的配置如何安全地改变数据面的转发行为？ |
 | 07 | [Apache Flink](https://github.com/apache/flink) · Java | `week-07-flink` | 无界数据上的计算如何管理时间、状态和恢复？ |
 | 08 | [Fast DDS](https://github.com/eProsima/Fast-DDS) · C++ | `week-08-fast-dds` | 去中心化的实时通信如何发现对端并约束投递成本？ |
 
@@ -79,13 +79,13 @@
 
 | Day | 专题 | 主题路径 | 实验或验收问题 | 状态 |
 |---|---|---|---|---|
-| 36 | Listener、Route、Cluster 与 Endpoint | `proxy-resource-model` | 用一条 HTTP 请求串起四类配置资源 | — |
-| 37 | xDS 版本、nonce 与 ACK/NACK | `xds-ack-nack` | 顺序发布有效、无效配置，检查代理保留的路由 | — |
-| 38 | 资源依赖与 warming | `resource-warming` | 延后发送依赖资源，观察新配置何时接流量 | — |
-| 39 | Endpoint 更新与负载均衡 | `endpoint-update` | 移除一个端点，观察新连接和已有请求 | — |
-| 40 | 异常实例摘除 | `outlier-detection` | 注入后端错误，观察探测窗口、摘除与恢复 | — |
-| 41 | 代理过载保护 | `overload-manager` | 改变资源压力，验证拒绝的位置和观测信号 | — |
-| 42 | **周复盘**：动态路由与配置回退 | `dynamic-routing-lab` | 注入坏配置和后端故障，验证更新隔离与恢复 | — |
+| 36 | [Listener、Route、Cluster 与 Endpoint](week-06-envoy/day-036-proxy-resource-model/code) | `proxy-resource-model` | 用一条 HTTP 请求串起四类配置资源 | ✅ |
+| 37 | [xDS 版本、nonce 与 ACK/NACK](week-06-envoy/day-037-xds-ack-nack/code) | `xds-ack-nack` | 顺序发布有效、无效配置，检查代理保留的路由 | ✅ |
+| 38 | [资源依赖与 warming](week-06-envoy/day-038-resource-warming/code) | `resource-warming` | 延后发送依赖资源，观察新配置何时接流量 | ✅ |
+| 39 | [Endpoint 更新与负载均衡](week-06-envoy/day-039-endpoint-update/code) | `endpoint-update` | 移除一个端点，观察新连接和已有请求 | ✅ |
+| 40 | [异常实例摘除](week-06-envoy/day-040-outlier-detection/code) | `outlier-detection` | 注入后端错误，观察探测窗口、摘除与恢复 | ✅ |
+| 41 | [代理过载保护](week-06-envoy/day-041-overload-manager/code) | `overload-manager` | 改变资源压力，验证拒绝的位置和观测信号 | ✅ |
+| 42 | [**周复盘**：动态路由与配置回退](week-06-envoy/day-042-dynamic-routing-lab/code) | `dynamic-routing-lab` | 注入坏配置和后端故障，验证更新隔离与恢复 | ✅ |
 
 ## W7 · Apache Flink
 
