@@ -212,6 +212,59 @@ int runViolationGuardAndSafeTeardownScenario()
                   << " server_destroyed=1\n";
     }
 
+    // C: 在首条回复写入途中取消，第二条回复仍在队列中。
+    {
+        class CancelDuringReply final : public FanoutEchoServerReactor {
+        public:
+            CancelDuringReply(std::shared_ptr<BidiStreamBridge> bridge, OwnershipTracker& tracker,
+                              std::atomic<bool>& destroyed, ClientBidiReactor& client)
+                : FanoutEchoServerReactor(bridge, tracker, destroyed), client_(client) {}
+
+            void OnReadDone(bool ok) override
+            {
+                FanoutEchoServerReactor::OnReadDone(ok);
+                if (ok) {
+                    client_.TryCancel();
+                }
+            }
+
+        private:
+            ClientBidiReactor& client_;
+        };
+
+        // 单线程执行器先处理已入队的 OnCancel，再取延迟写完成任务。
+        CallbackExecutor exec(1);
+        OwnershipTracker tracker;
+        auto bridge = BidiStreamBridge::create(exec, tracker, std::chrono::milliseconds{1});
+        std::atomic<bool> server_destroyed{false};
+        QueuedBidiClientReactor client(bridge, {"cancel-during-reply"});
+        new CancelDuringReply(bridge, tracker, server_destroyed, client);
+        client.begin();
+
+        require(client.waitForDone(std::chrono::seconds(2)), "cancelled reply reaches client OnDone");
+        waitServerDestroyed(server_destroyed);
+        exec.shutdown();
+
+        std::vector<std::string> server_events;
+        for (const auto& ev : tracker.events()) {
+            if (ev.side == "server" && ev.action != "StartRead" && ev.action != "OnReadDone") {
+                server_events.push_back(ev.action);
+                if (ev.action == "OnWriteDone") {
+                    require(ev.detail == "ok=0", "cancelled write must return its buffer with ok=false");
+                }
+            }
+        }
+        const std::vector<std::string> expected{
+            "StartWrite", "OnCancel", "OnWriteDone", "Finish", "OnDone", "ReactorDestroyed"
+        };
+        require(server_events == expected, "server must wait for OnWriteDone before Finish and destroy once");
+        require(client.finalStatus().code == StatusCode::kCancelled && client.replies().empty(),
+                "cancelled stream must not send queued replies");
+        require(tracker.violationCount() == 0 && tracker.eventsAfterOnDone() == 0,
+                "no violations or late callbacks during server write cancellation");
+        std::cout << "[cancel during server write] OnCancel -> OnWriteDone(false) -> Finish -> OnDone -> destroyed\n";
+    }
+
     std::cout << "PASS: Scenario 3 verified violation guards, TryCancel propagation, and safe teardown.\n";
     return 0;
 }

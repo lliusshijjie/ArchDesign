@@ -46,6 +46,9 @@ FanoutEchoServerReactor::~FanoutEchoServerReactor()
 void FanoutEchoServerReactor::OnReadDone(bool ok)
 {
     std::lock_guard<std::mutex> lk(mu_);
+    if (cancelled_ || finish_called_) {
+        return;  // 已派发的读回调可能晚于 OnCancel 到达，不再启动读写。
+    }
     if (ok) {
         const std::string base = in_msg_.payload;
         write_queue_.push_back(OwnedMessage{0, base + "#1"});
@@ -93,7 +96,11 @@ void FanoutEchoServerReactor::maybeStartNextWriteLocked()
 
 void FanoutEchoServerReactor::maybeFinishLocked()
 {
-    if (!finish_called_ && (cancelled_ || (read_closed_ && !write_in_flight_ && write_queue_.empty()))) {
+    // Finish 占用写方向。即使已经取消，也要等 OnWriteDone 归还队首消息。
+    if (finish_called_ || write_in_flight_) {
+        return;
+    }
+    if (cancelled_ || (read_closed_ && write_queue_.empty())) {
         finish_called_ = true;
         Finish(cancelled_ ? Status{StatusCode::kCancelled, "cancelled"} : Status{StatusCode::kOk, ""});
     }

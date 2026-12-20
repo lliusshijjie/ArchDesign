@@ -623,8 +623,8 @@ writing = false
 
 对应课程源码：
 
-- [OnWriteDone() (line 130)](/D:/my_project/ArchDesign/step2/week-04-grpc/day-023-bidi-reactor/code/test_reactors.cpp#L130)
-- [maybeStartNextWriteLocked() (line 153)](/D:/my_project/ArchDesign/step2/week-04-grpc/day-023-bidi-reactor/code/test_reactors.cpp#L153)
+- [OnWriteDone()](code/test_reactors.cpp#L137)
+- [maybeStartNextWriteLocked()](code/test_reactors.cpp#L160)
 
 实际生产环境还应该增加队列长度或总字节数限制，否则发送速度长期低于生产速度，内存就会持续增长。这个问题会在 Day 26 流量控制中进一步讨论。
 
@@ -980,7 +980,7 @@ void OnDone() override
 
 当然，如果对象由外部 RAII 容器管理，就应当在这里通知所有者完成释放，不能再自行 `delete this`。
 
-课程中的实现：[FanoutEchoServerReactor::OnDone() (line 81)](/D:/my_project/ArchDesign/step2/week-04-grpc/day-023-bidi-reactor/code/test_reactors.cpp#L81)
+课程中的实现见 [FanoutEchoServerReactor::OnDone()](code/test_reactors.cpp#L84)。
 
 ------
 
@@ -1314,11 +1314,11 @@ void OnCancel() override
 
 同时，服务端即使收到 `OnCancel()`，仍然需要最终调用一次 `Finish()`。
 
-## 10.1 我在课程实验中发现的一个问题
+## 10.1 取消时过早调用 Finish（已修复）
 
-当前课程代码 [test_reactors.cpp 第 94 行 (line 94)](/D:/my_project/ArchDesign/step2/week-04-grpc/day-023-bidi-reactor/code/test_reactors.cpp#L94) 的逻辑是：
+旧版 `maybeFinishLocked()` 只在正常结束分支检查了 `write_in_flight_`。
 
-```
+```cpp
 if (!finish_called_ &&
     (cancelled_ ||
      (read_closed_ &&
@@ -1333,9 +1333,7 @@ if (!finish_called_ &&
 
 你可以看出，只要 `cancelled_ == true`，就可以绕过 `write_in_flight_` 的判断。
 
-我额外构造了一个测试，在服务端写操作尚未完成时触发客户端取消。
-
-实际输出：
+假设服务端已提交第一条回复，第二条还在队列中。此时客户端取消，旧版实验曾记录到以下顺序。
 
 ```
 #8   server StartWrite
@@ -1349,62 +1347,33 @@ if (!finish_called_ &&
 
 课程模拟运行时允许这种顺序，但真实 gRPC 的 API 契约要求避免这种情况。
 
-## 10.2 更合理的结束判断
+## 10.2 先等在途写完成，再决定如何结束
 
-在本实验的状态模型下，可以将结束条件调整为：
+修复后的 [maybeFinishLocked()](code/test_reactors.cpp#L97) 在两个分支前统一检查写状态。三个回调都在持有同一把互斥锁时调用它。
 
-```
-void MaybeFinishLocked()
+```cpp
+void FanoutEchoServerReactor::maybeFinishLocked()
 {
-    if (finish_called_) {
+    if (finish_called_ || write_in_flight_) {
         return;
     }
-
-    if (write_in_flight_) {
-        return;
-    }
-
-    if (cancelled_) {
+    if (cancelled_ || (read_closed_ && write_queue_.empty())) {
         finish_called_ = true;
-
-        Finish(grpc::Status::CANCELLED);
-        return;
-    }
-
-    if (read_closed_ && write_queue_.empty()) {
-        finish_called_ = true;
-
-        Finish(grpc::Status::OK);
+        Finish(cancelled_ ? Status{StatusCode::kCancelled, "cancelled"} : Status{StatusCode::kOk, ""});
     }
 }
 ```
 
-然后由三个回调共同推动结束状态。
+- 正常结束时，`OnReadDone(false)` 标记读端关闭，服务端发完队列中的回复再调用 `Finish(OK)`。
+- 取消时，`OnCancel()` 标记取消并停止提交新读写。如果已有写操作，等 `OnWriteDone` 归还队首消息后再调用 `Finish(CANCELLED)`。尚未发送的回复随 Reactor 销毁，无需等待队列排空。
+
+在构建目录运行 `ctest -R day023_violation_guard_and_safe_teardown -V`。[场景 3C](code/bidi_scenarios.cpp#L215) 在服务端提交第一条回复后立即触发客户端取消，用单线程执行器固定这次交错，检查下列服务端事件顺序。
 
 ```
-OnReadDone(false)
-    └── MaybeFinishLocked()
-
-OnWriteDone(ok)
-    └── MaybeFinishLocked()
-
-OnCancel()
-    └── MaybeFinishLocked()
+StartWrite → OnCancel → OnWriteDone(false) → Finish → OnDone → ReactorDestroyed
 ```
 
-我在临时副本中修改判断条件后，再次运行了相同场景。
-
-```
-#8   server StartWrite
-#12  client TryCancel
-#14  server OnCancel
-#15  server OnWriteDone(false)
-#16  server Finish
-#17  server OnDone
-#18  server ReactorDestroyed
-```
-
-这样正在发送的消息就可以先安全结束，再执行 RPC 的终结操作。
+其他调度下，取消通知和写完成回调的先后顺序可能不同。关键约束是普通写仍在途时不能调用 `Finish()`，整条流也只能结束一次。
 
 对于完整生产实现，还需要处理独立的写失败路径，并保证外部业务任务已经停止发起新操作。
 
@@ -1479,7 +1448,7 @@ AsyncSession
 5. **客户端外部异步操作通过 Hold 纳入生命周期管理。**
 6. **`OnDone` 是整个 Reactor 最终清理的安全时机。**
 
-本次我在 WSL 中运行了课程原有的三组实验，全部通过。额外的取消竞态实验也已验证。实验使用课程自建的 C++20 模拟运行时，真实 gRPC 行为通过 v1.72.0 上游源码及官方契约核对。发现的取消时序问题仅在临时副本中进行了验证，没有修改仓库代码。
+三组实验使用课程自建的 C++20 模拟运行时，场景 3C 覆盖服务端写入期间的取消竞态。实际 gRPC 的回调契约可对照 v1.72.0 上游源码和官方最佳实践。
 
 ------
 

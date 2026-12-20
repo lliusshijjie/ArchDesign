@@ -27,7 +27,7 @@ private:
 };
 
 // 1-to-2 双向流服务端 Reactor：在构造函数中发起首次 StartRead，借助写队列保证同时最多 1 个在途 StartWrite，并在 OnDone 中 delete this。
-class FanoutEchoServerReactor final : public ServerBidiReactor {
+class FanoutEchoServerReactor : public ServerBidiReactor {
 public:
     FanoutEchoServerReactor(std::shared_ptr<BidiStreamBridge> bridge,
                             OwnershipTracker& tracker,
