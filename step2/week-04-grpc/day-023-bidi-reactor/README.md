@@ -1,259 +1,1512 @@
----
-day: "23"
-week: 4
-delivered_on: "2026-12-17"
-title: "双向流与 callback reactor"
-tool: "gRPC v1.72.0"
-source:
-  - "include/grpcpp/support/client_callback.h: ClientBidiReactor, StartCall, AddHold, RemoveHold, StartRead, StartWrite, StartWritesDone, OnDone"
-  - "include/grpcpp/support/server_callback.h: ServerBidiReactor, StartRead, StartWrite, Finish, OnCancel, OnDone"
-  - "include/grpcpp/impl/call_op_set.h: CallOpSet, CallOpSendMessage, CallOpRecvMessage"
-  - "src/core/lib/surface/call.cc: grpc_call_start_batch"
-patterns:
-  - "每次 StartRead/StartWrite 把消息缓冲区的所有权借给运行时，直到 OnReadDone/OnWriteDone 交还后才允许再次读写或修改"
-  - "同一方向严格单飞（in-flight <= 1）：应用层必须用独立写队列配合 OnWriteDone 串联后续 StartWrite"
-  - "客户端用 AddHold/RemoveHold 把外部异步生产线程的生命周期纳入 OnDone 门禁，阻止服务端 Finish 后提前触发 OnDone"
-  - "OnDone 是绝对终态屏障：只有所有进行中操作归零且 holds 归零后才触发一次，服务端通常在此执行 delete this"
-prerequisites:
-  - "Week 04 导读"
-  - "Day 22 Proto 接口与消息成帧"
-estimated_minutes: 110
-primary_language: "C++20"
-environment: "Linux / WSL2"
----
+# Day 23 · gRPC 双向流与 Callback Reactor
 
-# Day 23 · 双向流与 callback reactor
+对应课程：[Day 23 · 双向流与 Callback Reactor](/D:/my_project/ArchDesign/step2/week-04-grpc/day-023-bidi-reactor/README.md)
 
-> gRPC C++ 的 `Callback` 双向流表面把“一次异步 I/O 调用”变成了一份严格的**缓冲区所有权租借契约**：调用 `StartRead(&msg)` 或 `StartWrite(&msg)` 时，缓冲区所有权从应用侧移交运行时，在 `OnReadDone` / `OnWriteDone` 交还之前，应用既不能在同一方向发起第二次操作，也不能修改缓冲区；全流只有等服务端 `Finish()`、双方在途操作归零且客户端所有 `AddHold()` 全部 `RemoveHold()` 之后，才允许触发 `OnDone` 做最后清理（如 `delete this`）。
+上一节我们研究了一个 C++ 对象如何经过 Protobuf 序列化、gRPC 消息封装、HTTP/2 分帧，最终传输到对端。
 
-## 0. 工程问题与运行前预测
+今天我们往上走一层，研究**异步通信框架如何管理读写操作和对象生命周期**。
 
-刚把阻塞式 `Stream->Read/Write` 迁移到 gRPC C++ `Callback` 双向流（`ClientBidiReactor` / `ServerBidiReactor`）的工程团队，上线压测往往会连续踩中三颗定时炸弹：
+考虑到你已经接触过 Muduo、线程池以及 SP6 驱动与 EMC 的异步通信，今天我们重点研究以下几个工程问题。
 
-1. **同一方向连发两次 `StartWrite`，或者把元素存进 `std::vector` 后继续 `push_back`**：在上一条的 `OnWriteDone` 还没回调之前发第二条 `StartWrite`，不仅违反 gRPC 单写通道契约，如果队列用的是 `std::vector` 还会因扩容让正在被运行时读取的 `const Request*` 指针瞬间变成悬空指针；
-2. **刚调用完 `Finish()` 或 `StartWritesDone()` 就销毁 Reactor 或释放缓冲**：`Finish()` 只是提交终结意图，此时可能还有已经派发出去的 `OnReadDone` 回调或 `OnCancel` 正在线程池队列里执行，提前析构必然造成 `Use-After-Free`；
-3. **外部生产线程忘记调用 `AddHold()`（或调用了忘记 `RemoveHold()`）**：服务端在收到首包时就立刻返回 `PERMISSION_DENIED` 并完成调用，如果没加 `AddHold()`，`OnDone` 会抢在外部异步生产线程写入前提前触发并把对象删掉；反过来加了 `AddHold()` 却漏掉一条错误分支的 `RemoveHold()`，则会导致 `OnDone` 永远不触发、连接对象永久泄漏。
+- 双向流如何实现真正的异步读写？
+- 为什么允许同时读写，却不允许同时发起两次写？
+- 异步操作过程中，消息对象究竟由谁管理？
+- 回调尚未执行完成时，连接断开怎么办？
+- 为什么 gRPC 源码中可以出现 `delete this`？
+- 外部业务线程还持有 Reactor 指针时，如何安全销毁对象？
 
-今天通过多线程回调执行器与所有权追踪实验，**从 `StartRead` 追到 `OnDone` 并标记消息所有权**，回答四个问题：
+这节课涉及的设计思想，也可以直接迁移到你们自己的 C++ 异步通信框架中。
 
-1. 在 1-to-2 全双工流控回显里，读写两条线如何各自推进互不阻塞，每条消息缓冲区经历了哪两次所有权交接？
-2. 为什么每条流的读方向与写方向分别最多只允许 1 个在途操作（`max_concurrent_reads == 1`、`max_concurrent_writes == 1`），需要连续发送多条消息时队列该放在哪里？
-3. 客户端 `AddHold()` 为什么必须在 `StartCall()` 之前调用？当服务端早已 `Finish()` 时，`AddHold()` 如何挡住 `OnDone` 直到 `RemoveHold()`？
-4. 中途触发 `TryCancel()` 时，`OnCancel()`、`OnReadDone(false)`、`Finish()` 与 `OnDone()` 的收口门槛分别是什么？
+------
 
-### 运行前预测
+# 一、理解双向流 Bidirectional Streaming
 
-- **预测 1（全双工所有权交接与单飞上限）**：客户端向 `FanoutEchoServerReactor` 发送 3 条请求、服务端每收到 1 条回吐 2 条（共 6 条）。即使读写并发交错运行，追踪器记录的每侧并发读/并发写水位严格为 `1`，全部 `APP -> RUNTIME_READ/WRITE -> APP` 成对闭环，且 `OnDone` 之后零业务回调、`delete this` 干净执行。
-- **预测 2（`AddHold` 门禁与泄漏探针）**：客户端先 `AddHold()` 再 `StartCall()`，外部生产线程睡 60ms 才调 `RemoveHold()`；服务端在第 ~5ms 就调 `Finish(PERMISSION_DENIED)`。在第 35ms 观测时，虽然 `server_finished == 1` 但 `holds == 1`，`client_on_done` 仍为 `0`；直到 60ms 释放 `RemoveHold()` 后 `OnDone(PERMISSION_DENIED)` 才立即触发。若不释放 `RemoveHold()`，`waitForDone(40ms)` 会超时卡在 `holds == 1`。
-- **预测 3（三类违规拦截与取消收敛）**：连续两次 `StartWrite`、`StartWritesDone` 后继续 `StartWrite`、以及在 `RUNTIME_WRITE` 借用期内原地改写消息都会被运行时当场记为违规拦截；流中途 `TryCancel()` 会触发服务端 `OnCancel()`、唤醒挂起的读（`ok=0`）并按屏障完成双向 `OnDone` 清理。
+我们沿用上一节讨论过的终端管理系统。
 
-## 1. 架构设计：所有权流转、操作计数与 `OnDone` 屏障
+假设有一个终端 Agent 和一个管理中心。
 
-```mermaid
-sequenceDiagram
-    participant C as ClientBidiReactor
-    participant B as BidiStreamBridge (c2s / s2c)
-    participant S as ServerBidiReactor
-    participant E as CallbackExecutor (2 threads)
+Agent 需要主动上报：
 
-    Note over S: 构造时 attach 并 StartRead(&in) [APP -> RUNTIME_READ]
-    C->>B: AddHold() [holds=1] -> StartCall()
-    C->>B: StartRead(&in) [APP -> RUNTIME_READ]
-    C->>B: StartWrite(&req1) [APP -> RUNTIME_WRITE, ops++]
-    B-->>E: flush 完成 -> req1 归还 APP -> C.OnWriteDone(1)
-    B-->>E: 投递 req1 给 S -> in 归还 APP -> S.OnReadDone(1)
-    S->>B: StartWrite(queue.front()) [APP -> RUNTIME_WRITE]
-    S->>B: StartRead(&in) [继续收包]
-    C->>B: StartWritesDone() -> C.OnWritesDoneDone(1)
-    B-->>E: c2s 关闭 -> S.OnReadDone(0 EOF)
-    S->>B: 写队列排空后 Finish(OK) -> s2c 关闭
-    B-->>E: server_active_ops==0 -> S.OnDone() -> delete this
-    B-->>E: s2c 读空 -> C.OnReadDone(0 EOF)
-    Note over C,B: 仅当 server_finished && client_active_ops==0 && holds==0
-    C->>B: 外部线程 RemoveHold() [holds=0]
-    B-->>E: 突破屏障 -> C.OnDone(OK)
+- 心跳信息
+- 终端状态
+- 安全告警
+- 任务执行结果
+
+管理中心需要主动下发：
+
+- 新的安全策略
+- 扫描任务
+- 软件安装任务
+
+定义如下接口。
+
+```
+service AgentService {
+    rpc Session(stream AgentMessage)
+        returns (stream ServerMessage);
+}
+
+message AgentMessage {
+    uint64 request_id = 1;
+    string content = 2;
+}
+
+message ServerMessage {
+    uint64 request_id = 1;
+    string content = 2;
+}
 ```
 
-关键对象与所有权/屏障不变量：
+双方建立一次 RPC 后，就可以持续通信。
 
-| 对象 / 字段 | 职责 | 持有方 / 改写时机 | 核心不变量 |
-|---|---|---|---|
-| `OwnedMessage::owner` | 标记单条消息缓冲区当前归属 | `StartRead`/`StartWrite` 时切入 `RUNTIME_*`；回调前切回 `APP` | 非 `APP` 期间，应用不得写入、移动或析构该缓冲区 |
-| `std::deque<OwnedMessage>` | 应用层待发送消息队列 | 仅由对应端 Reactor 在持锁下入队和队首出队 | 必须用 `std::deque`（元素地址稳定）而非 `std::vector`，且仅队首处于 `StartWrite` |
-| `client_active_ops_` / `server_active_ops_` | 在途异步操作计数 | `Start*` / 调度 `OnCancel` 时 `+1`；对应 `On*Done` / `OnCancel` **返回后** `-1` | 计数归零前绝不调度 `OnDone`，杜绝 `OnDone` 与其他回调并发 |
-| `client_holds_` | 客户端外部线程存活门禁 | 仅允许在 `StartCall()` 前 `AddHold()`；外部线程退出前 `RemoveHold()` | `client_holds_ > 0` 时即使服务端已 `Finish()` 也不得触发 `OnDone` |
-
-## 2. 上游 gRPC 源码走读（`v1.72.0`）
-
-对应实现分布于以下四个核心文件（固定参考 [`v1.72.0`](https://github.com/grpc/grpc/releases/tag/v1.72.0)）：
-
-1. **客户端与服务端回调基类**：
-   - [`include/grpcpp/support/client_callback.h`](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/support/client_callback.h) 定义了 `ClientBidiReactor<Request, Response>`，以及 `AddHold()`、`RemoveHold()`、`StartCall()`、`StartRead()`、`StartWrite()`、`StartWritesDone()` 与 `OnDone(const Status&)` 的契约注释；
-   - [`include/grpcpp/support/server_callback.h`](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/support/server_callback.h) 定义了 `ServerBidiReactor<Request, Response>`，包含构造函数中可发起的 `StartRead()`、`StartWrite()`、`Finish()`、`OnCancel()` 与无参终态 `OnDone()`。
-2. **底层批处理与回调派发粘合**：
-   - [`include/grpcpp/impl/call_op_set.h`](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/impl/call_op_set.h) 把 C++ Reactor 的单步读写封装进 C-core 批处理操作集（`CallOpSendMessage`、`CallOpRecvMessage` 等），持有指向用户消息指针的借用引用直至批处理完成；
-   - [`src/core/lib/surface/call.cc`](https://github.com/grpc/grpc/blob/v1.72.0/src/core/lib/surface/call.cc) 通过 `grpc_call_start_batch()` 把发送、接收、半关闭与状态收口交给下层通道过滤器与 `chttp2` 传输层，并在全部在途批次完成时派发最终完成回调。
-
-### 同步核对上游符号的检索命令
-
-```bash
-rg -n "class ClientBidiReactor|AddHold|RemoveHold|StartWritesDone|OnDone" \
-  include/grpcpp/support/client_callback.h
-rg -n "class ServerBidiReactor|StartRead|StartWrite|Finish|OnCancel|OnDone" \
-  include/grpcpp/support/server_callback.h
-rg -n "CallOpSendMessage|CallOpRecvMessage|grpc_call_start_batch" \
-  include/grpcpp/impl/call_op_set.h src/core/lib/surface/call.cc
+```
+Agent                              Server
+  │                                   │
+  │ ──────── 终端注册 ────────────────► │
+  │ ◄─────── 注册成功 ───────────────── │
+  │                                   │
+  │ ──────── 心跳上报 ────────────────► │
+  │ ──────── 进程告警 ────────────────► │
+  │                                   │
+  │ ◄─────── 策略更新 ───────────────── │
+  │ ◄─────── 扫描任务 ───────────────── │
+  │                                   │
+  │ ──────── 扫描进度 ────────────────► │
+  │ ──────── 扫描结果 ────────────────► │
+  │                                   │
 ```
 
-### 可迁移的 5 项工程手法
+这里所有消息可以属于同一个 HTTP/2 Stream。
 
-1. **单飞约束（1 In-Flight Per Direction）+ 调用侧排空队列**：把“并发多条请求如何排队”留在应用层可控的 `std::deque` 上，运行时每条流只需跟踪单个读槽位和单个写槽位，也顺便让背压和取消极其简单。
-2. **在回调返回之后才递减 `active_ops_`** ：不能在触发 `OnReadDone`/`OnWriteDone` 之前就扣减计数；否则在多线程调度下，另一条线程收到 `Finish` 后可能会先一步把 `OnDone` 投递出来并销毁对象。
-3. **不在持有状态机互斥锁时执行用户虚函数回调**：运行时锁（`BidiStreamBridge::mu_`）只在推进状态、摘取消息和拷贝回调指针时短暂持有，随后解锁再进 `On*Done`，防止用户回调里立刻调用 `StartRead`/`StartWrite` 或拿用户锁导致死锁。
-4. **外置显式 Hold 计数替换隐式猜测**：当非回调线程（定时器、上游 Kafka 消费者等）需要投递消息给 Reactor 时，通过 `AddHold`/`RemoveHold` 显式声明引用区间，比用 `shared_ptr` 到处乱传更能把析构点收敛在唯一的 `OnDone`。
-5. **用 `delete this` 收拢自销毁路径**：在服务端把堆分配的 Reactor 的释放点唯一绑定在 `OnDone()` 里，只要状态机保证 `OnDone` 只调用一次且之后不再解引用任何 Reactor 指针，生命周期就是封闭可证的。
+双方各自决定什么时候发送消息，读写方向相互独立。同一方向内的消息保持发送顺序。
 
-### 不适用边界（反例）
+## 1.1 如果让你自己实现
 
-- **单线程极简脚本或内部低频调用工具**：如果一次只需顺序发一个请求等结果，阻塞同步 Stub 或 `std::future` 接口比手写 `StartRead`/`OnReadDone` + 队列 + `AddHold` 心智负担小得多。
-- **要求由网络库替业务缓存无限多未发送消息的场景**：Callback Reactor 刻意要求“上一次没写完就不能塞下一条”，不适合把大量未背压的数据一股脑丢给库内部无界排队。
+使用传统同步阻塞 API，最容易想到的方式是创建两个线程。
 
-## 3. 故障定位表与 PR 评审练习
+```
+// 接收线程
+void ReadThread()
+{
+    ServerMessage msg;
 
-### 第一断点定位表
+    while (stream->Read(&msg)) {
+        HandleMessage(msg);
+    }
+}
+// 发送线程
+void WriteThread()
+{
+    while (running) {
+        auto msg = queue.pop();
 
-| 故障现象 | 第一断点检查点 | 常见根因 | 修复方向 |
-|---|---|---|---|
-| 偶发崩溃在序列化阶段，或收到对端乱码内容 | 发送队列容器类型与 `StartWrite` 位置 | 用 `std::vector` 存待发消息并在 `StartWrite(&q.back())` 在途时继续 `push_back`，扩容导致悬空指针 | 改用指针稳定的 `std::deque`，且只把 `q.front()` 交给 `StartWrite`，直到 `OnWriteDone` 才 `pop_front` |
-| 服务端刚连上还没写完数据，客户端 `OnDone` 已经触发把连接删了 | `AddHold()` 调用位置或外部线程启动顺序 | `AddHold()` 写在了 `StartCall()` 之后，或者根本没调 `AddHold()` | 确保所有外部引用所需的 `AddHold()` 全部在 `StartCall()` 之前完成 |
-| 压测结束后服务进程里 Reactor 对象数量只增不减 | `client_holds_` 与 `active_ops_` 快照 | 某条异常分支（如 `OnWriteDone(false)` 或 `OnCancel()`）漏了 `RemoveHold()` 或漏了调用 `Finish()` | 核对每个 `AddHold` 对应唯一 `RemoveHold`，保证 `OnCancel` 或 `OnReadDone(false)` 后最终必进 `Finish` |
-| `OnDone` 正在执行 `delete this`，同时另一个线程还在跑 `OnCancel` | `BidiStreamBridge` 的 `active_ops_` 递减时机 | 在调度回调前就把 `active_ops_` 减掉，或者在 `TryCancel` 后没等 `OnCancel` 返回就触发 `OnDone` | 把 `active_ops_--` 严格放在 `target->On*()` 调用返回之后 |
-
-### PR 变更评审练习
-
-假设同事为了简化 `FanoutEchoServerReactor`，提交了如下修改：
-
-```cpp
-void FanoutEchoServerReactor::OnReadDone(bool ok) {
-    if (ok) {
-        OwnedMessage r1{0, in_msg_.payload + "#1"};
-        OwnedMessage r2{0, in_msg_.payload + "#2"};
-        StartWrite(&r1); // 缺陷 1：栈局部变量地址传给异步 StartWrite
-        StartWrite(&r2); // 缺陷 2：连续两次 StartWrite 违反单飞契约
-        StartRead(&in_msg_);
-    } else {
-        Finish(Status{StatusCode::kOk, ""});
-        delete this;     // 缺陷 3：未等待 OnDone 屏障就自毁
+        if (!stream->Write(msg)) {
+            break;
+        }
     }
 }
 ```
 
-请指出这处片段里的三处致命问题：
-1. **栈变量悬空指针（UAF）**：`r1` 与 `r2` 在 `OnReadDone` 返回那一刻就已销毁，异步底层写线程读取时直接踩栈内存；
-2. **违规双写（`DOUBLE_START_WRITE`）**：未等第一条 `OnWriteDone` 返回就发起第二次 `StartWrite`，应该存入成员 `std::deque<OwnedMessage>` 并在 `OnWriteDone` 中驱动下一条；
-3. **绕过 `OnDone` 提前销毁**：调用 `Finish()` 后可能仍有先前在途的 `StartWrite` 或 `OnCancel` 尚未返回，直接在 `OnReadDone` 里 `delete this` 会导致后续回调踩野指针。
+这种实现没有问题。
 
-## 4. C++20 实验与实时验证
+但是如果服务端要维护大量终端会话，每条会话都占用独立的阻塞线程，线程资源和调度开销就会成为需要考虑的问题。
 
-实验源码位于 [code/](code/)，无任何第三方库依赖（仅用标准 C++20 线程与同步原语）：
+于是我们引入异步模型。
 
-- [CMakeLists.txt](code/CMakeLists.txt)：Linux 平台校验、`-Wall -Wextra` 与 3 组 `ctest` 验证用例；
-- [callback_executor.hpp](code/callback_executor.hpp) / [callback_executor.cpp](code/callback_executor.cpp)：2 线程回调线程池（含定时延时写完成以制造真实全双工并发重叠）；
-- [ownership_tracker.hpp](code/ownership_tracker.hpp) / [ownership_tracker.cpp](code/ownership_tracker.cpp)：消息借用所有权状态（`APP` / `RUNTIME_READ` / `RUNTIME_WRITE`）、并发水位统计、违规拦截记录及 `OnDone` 后置调用检测；
-- [bidi_runtime.hpp](code/bidi_runtime.hpp) / [bidi_runtime.cpp](code/bidi_runtime.cpp)：贴合上游签名的 `ClientBidiReactor`、`ServerBidiReactor` 与线程安全的 `BidiStreamBridge` 状态机；
-- [test_reactors.hpp](code/test_reactors.hpp) / [test_reactors.cpp](code/test_reactors.cpp)：1-to-2 扇出服务端、全双工队列客户端、`AddHold` 客户端以及刻意触发违规的测试 Reactor；
-- [bidi_scenarios.hpp](code/bidi_scenarios.hpp) / [bidi_scenarios.cpp](code/bidi_scenarios.cpp) / [main.cpp](code/main.cpp)：三组端到端场景编排与 CLI 入口。
+------
 
-### 在 Linux 或 WSL2 构建并运行测试
+# 二、Callback Reactor 编程模型
 
-所有构建和产物均放在系统 `/tmp` 临时目录中，退出后自动清理，不污染仓库目录：
+gRPC C++ 提供了三种主要的编程方式。
 
-```bash
-(
-  set -euo pipefail
-  build=$(mktemp -d /tmp/day023-build-XXXXXX)
-  trap 'rm -rf -- "$build"' EXIT
-  cmake -S step2/week-04-grpc/day-023-bidi-reactor/code -B "$build"
-  cmake --build "$build" --parallel 4
-  (cd "$build" && ctest --output-on-failure -V)
-)
+| API                 | 编程模型     | 特点                               |
+| ------------------- | ------------ | ---------------------------------- |
+| Sync API            | 同步阻塞     | 简单直观                           |
+| CompletionQueue API | 异步完成队列 | 手动处理事件、Tag 和状态机         |
+| Callback API        | 异步回调     | 框架负责完成事件派发，业务实现回调 |
+
+本节重点学习 Callback API，这也是目前 gRPC 官方推荐优先使用的 C++ API。[官方最佳实践](https://grpc.io/docs/languages/cpp/best_practices/)
+
+其中有两个非常重要的类。
+
+```
+grpc::ClientBidiReactor<Request, Response>
+grpc::ServerBidiReactor<Request, Response>
 ```
 
-### 实测输出（WSL2 Linux 6.6.87 / GCC 13.3.0 / CMake 3.28.3）
+每次双向流 RPC 通常对应一个客户端 Reactor 对象和一个服务端 Reactor 对象。
 
-在 WSL2 Ubuntu 24.04（`g++ 13.3.0`、`cmake 3.28.3`、`-Wall -Wextra`）下零警告编过，并运行全部 3 项 CTest、5 次连续压测以及 `-fsanitize=address,undefined` 检错全通过，实测输出如下：
+## 2.1 与 Muduo 的 Reactor 有什么关系？
 
-```text
-1: === Scenario 1: bidi_ownership_trace ===
-1: [trace] total_events=47 max_concurrent_reads=1 max_concurrent_writes=1 violations=0 post_done_events=0
-1:   #1 [server] StartRead msg=0 own=APP -> RUNTIME_READ ops=1
-1:   #3 [client] StartRead msg=0 own=APP -> RUNTIME_READ ops=1
-1:   #4 [client] StartWrite msg=1 own=APP -> RUNTIME_WRITE ops=2 (req-1)
-1:   #5 [client] OnWriteDone msg=1 own=RUNTIME_WRITE -> APP ops=2 (ok=1)
-...
-1:   #19 [client] StartWritesDone msg=0 own=- ops=3
-...
-1:   #25 [server] OnReadDone msg=0 own=RUNTIME_READ -> APP ops=2 (ok=0(EOF))
-...
-1:   #41 [server] Finish msg=0 own=- ops=1 (OK)
-1:   #42 [client] OnReadDone msg=6 own=RUNTIME_READ -> APP ops=1 (ok=1:req-3#2)
-1:   #43 [client] StartRead msg=0 own=APP -> RUNTIME_READ ops=2
-1:   #44 [server] OnDone msg=0 own=- ops=0 (self-cleanup)
-1:   #45 [server] ReactorDestroyed msg=0 own=- ops=0 (~FanoutEchoServerReactor)
-1:   #46 [client] OnReadDone msg=0 own=RUNTIME_READ -> APP ops=1 (ok=0(EOF))
-1:   #47 [client] OnDone msg=0 own=- ops=0 (OK)
-1: PASS: Scenario 1 verified full-duplex ownership handoffs and OnDone barrier.
-1/3 Test #1: day023_bidi_ownership_trace ................   Passed    0.03 sec
+还记得之前学习 Muduo 时写过的代码吗？
 
-2: === Scenario 2: client_hold_and_async_producer ===
-2: [at 35ms] server_finished=1 holds=1 client_on_done=0
-2: [after RemoveHold] client_on_done=1 status=PERMISSION_DENIED
-2: [hold leak probe] waitForDone(40ms)=timeout server_finished=1 holds=1
-2: PASS: Scenario 2 verified AddHold protection and missing-RemoveHold diagnosis.
-2/3 Test #2: day023_client_hold_and_async_producer ......   Passed    0.10 sec
-
-3: === Scenario 3: violation_guard_and_safe_teardown ===
-3: [faulty client] double_write=1 write_after_half_close=1 server_destroyed=1
-3: [mid-stream TryCancel] mutated_while_lent=1 status=CANCELLED post_done_events=0 server_destroyed=1
-3: PASS: Scenario 3 verified violation guards, TryCancel propagation, and safe teardown.
-3/3 Test #3: day023_violation_guard_and_safe_teardown ...   Passed    0.04 sec
-
-100% tests passed, 0 tests failed out of 3
+```
+server.setConnectionCallback(...);
+server.setMessageCallback(...);
+server.setWriteCompleteCallback(...);
 ```
 
-对照运行结果与运行前预测：
-- **Scenario 1**：47 条事件里客户端与服务端读写完全交错推进，但 `max_concurrent_reads=1`、`max_concurrent_writes=1`、`violations=0`、`post_done_events=0`；服务端 `#44` 执行 `OnDone` 触发 `#45` 析构自毁，客户端收到全部 6 条扇出回复并在读到 `#46` EOF 后触发 `#47 OnDone(OK)`。
-- **Scenario 2**：第 35ms 时服务端已 `server_finished=1`，但 `holds=1` 成功阻拦了 `client_on_done=0`；外部线程在 60ms 释放 `RemoveHold` 后 `OnDone` 带着原封不动的 `PERMISSION_DENIED` 顺利触发；泄漏探针也如实观察到了 `waitForDone(40ms)` 超时停在 `holds=1`。
-- **Scenario 3**：运行时准确拦截了双写（`double_write=1`）、半关闭后再写（`write_after_half_close=1`）以及写借用期间原地修改缓冲（`mutated_while_lent=1`），并在 `TryCancel` 后有序收口。
+gRPC 采用了类似的事件驱动思想。
 
-*(注：本实验已完整验证于 WSL2 Linux x86_64 环境，其中多线程交错事件编号随调度略有浮动；未使用上游完整 `grpc++` 库进行真实网络构建。)*
+| Muduo                   | gRPC Callback           |
+| ----------------------- | ----------------------- |
+| `TcpConnection`         | 一次 RPC 对应的 Reactor |
+| `send()`                | `StartWrite()`          |
+| `MessageCallback`       | `OnReadDone()`          |
+| `WriteCompleteCallback` | `OnWriteDone()`         |
+| 连接关闭后的清理        | `OnDone()`              |
 
-## 5. 迁移检查表
+不过两者的事件语义有区别。
 
-- **接口与生命周期**：每个异步操作是否在设计文档中写明“交出所有权点”和“交还所有权点”，并由状态断言保护单飞？
-- **测试覆盖**：是否在 AddressSanitizer 下覆盖“并发全双工读写”“服务端早退 + `AddHold` 延迟释放”与“在途写中途取消”三类场景？
-- **可观测性**：能否通过指标或日志直接看到当前的 `active_ops` 与 `holds` 计数，以定位 `OnDone` 迟迟不触发的对象泄漏？
+Muduo 更多关注 Socket 的读写就绪以及连接缓冲区，而 gRPC Callback API 向应用暴露的是**异步操作的完成事件**。
 
-## 6. 练习与自测
+可以将其理解为更接近 Proactor 的编程体验。
 
-- **基础题**：在 `FanoutEchoServerReactor` 里把 1-to-2 改成 1-to-5 扇出，并开启更大的 `write_delay`（如 `15ms`），观察客户端读端在客户端尚未 `StartWritesDone` 时就能陆续收到早期响应。
-- **进阶题**：给 `ClientBidiReactor` 增加一条外部线程周期推送消息的逻辑（使用 `AddHold()` 保护），在收到服务端 `PERMISSION_DENIED` 后测试外部线程如何通过原子关闭标记安全退出并最终 `RemoveHold()`。
-- **挑战题**：参考 Day 23 的 `OwnershipTracker`，为项目里已有的异步网络回调接口实现一个 Debug 期编译开关守卫，当缓冲区处于借用期时一旦发生二次读写或提前析构就立即打印调用点。
+```
+                 应用层 Reactor
+                 ┌──────────────┐
+                 │ StartRead    │
+                 │ StartWrite   │
+                 └──────┬───────┘
+                        │ 提交操作
+                        ▼
+                 gRPC Runtime
+                 ┌──────────────┐
+                 │ 序列化        │
+                 │ HTTP/2       │
+                 │ 网络 I/O     │
+                 │ 完成事件调度   │
+                 └──────┬───────┘
+                        │ 操作完成
+                        ▼
+                 ┌──────────────┐
+                 │ OnReadDone   │
+                 │ OnWriteDone  │
+                 │ OnDone       │
+                 └──────────────┘
+```
 
-<details>
-<summary>自测题与答案（点击展开）</summary>
+------
 
-1. **为什么 `ClientBidiReactor::AddHold()` 必须在 `StartCall()` 之前调用？**
-   > `StartCall()` 一旦发出，RPC 可能在微秒级就从本地过滤器或快速失败后端直接结束并满足 `server_finished && active_ops == 0`。若先调 `StartCall()` 再去调用 `AddHold()`，可能此时 `OnDone` 已经在另一个回调线程里开始执行并销毁了 Reactor，`AddHold()` 就会变成一次竞态或 UAF。
-2. **为什么同一个 Reactor 不能用 `std::vector<Response>` 存待发送消息并一边 `push_back` 一边 `StartWrite(&q.back())`？**
-   > 一方面，连续两次 `StartWrite` 本身违反单飞约束；另一方面，即使只让队首处于 `StartWrite`，向 `std::vector` 尾部 `push_back` 新消息仍可能触发底层重新分配和搬移，让运行时持有的队首元素指针当场失效。使用 `std::deque`（或对象节点链表）才能保证插入新元素不移动既有元素地址。
-3. **为什么 `OnDone()` 是执行 `delete this` 的唯一安全时机，而在 `Finish()` 之后立刻 `delete this` 是错的？**
-   > `Finish()` 只是服务端向运行时提交终结状态的操作，调用它时可能仍有更早发起的 `OnWriteDone` 或 `OnCancel` 尚未执行完毕。只有在运行时确认 `server_finished`、所有挂起操作计数 `active_ops == 0` 之后才触发 `OnDone()`，并且确保之后再也不访问该 Reactor 指针。
+# 三、异步读写到底是如何工作的？
 
-</details>
+先看客户端的核心 API。
 
-## 7. 模式卡片与下节预告
+```
+class ClientBidiReactor {
+public:
+    void StartCall();
 
-- **模式名称**：Explicit Ownership Borrow + Hold-Gated Terminal Barrier（显式缓冲借用与引用计数终态屏障）
-- **核心不变量**：单方向同时最多 1 个在途读写操作；缓冲区借用期内只读/独占；仅当终结条件与所有操作计数及 Hold 计数全部归零时，才触发唯一的 `OnDone`。
-- **下节预告 · Day 24**：[半关闭与最终状态](../../ROADMAP.md#w4--grpc)——沿着今天已经见到的 `StartWritesDone()` 与 `Finish()` 往下追，拆解客户端关闭上行写端后服务端如何继续完整下发响应流，并最终通过 HTTP/2 `TRAILING HEADERS` 收敛 `grpc-status`。
+    void StartRead(Response* msg);
+
+    void StartWrite(const Request* msg);
+
+    void StartWritesDone();
+
+    void AddHold();
+    void RemoveHold();
+
+    virtual void OnReadDone(bool ok);
+
+    virtual void OnWriteDone(bool ok);
+
+    virtual void OnWritesDoneDone(bool ok);
+
+    virtual void OnDone(const grpc::Status& status);
+};
+```
+
+这里省略了部分重载和内部实现。
+
+真实源码：[client_callback.h 第 213 行](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/support/client_callback.h#L213)
+
+可以先将这些接口分为两类。
+
+| 主动发起操作        | 异步完成回调         |
+| ------------------- | -------------------- |
+| `StartRead()`       | `OnReadDone()`       |
+| `StartWrite()`      | `OnWriteDone()`      |
+| `StartWritesDone()` | `OnWritesDoneDone()` |
+| 整个 RPC 生命周期   | `OnDone()`           |
+
+## 3.1 异步读取
+
+假设我们有一个客户端 Reactor。
+
+```
+class AgentReactor
+    : public grpc::ClientBidiReactor<
+          AgentMessage, ServerMessage> {
+private:
+    ServerMessage in_msg_;
+};
+```
+
+启动一次读取。
+
+```
+StartRead(&in_msg_);
+```
+
+调用返回时，消息可能还没有到达。
+
+gRPC 记住了你提供的接收缓冲区，等收到消息并完成反序列化之后，再调用：
+
+```
+void OnReadDone(bool ok) override
+{
+    if (ok) {
+        HandleMessage(in_msg_);
+
+        StartRead(&in_msg_);
+    }
+}
+```
+
+注意最后这一句。
+
+```
+StartRead(&in_msg_);
+```
+
+**每次 `StartRead()` 只申请读取一条消息。**
+
+如果还想继续接收，就需要重新发起一次读取。
+
+整个过程如下。
+
+```
+StartRead(&in_msg_)
+        │
+        │ 等待网络数据，调用线程可以返回
+        ▼
+收到消息 A
+        │
+        ▼
+OnReadDone(true)
+        │
+        ├── 处理消息 A
+        │
+        └── StartRead(&in_msg_)
+                    │
+                    ▼
+                收到消息 B
+                    │
+                    ▼
+              OnReadDone(true)
+                    │
+                    └── StartRead(...)
+```
+
+这实际上构成了一条由完成回调驱动的异步循环。
+
+如果收到：
+
+```
+OnReadDone(false);
+```
+
+说明本次读取没有得到有效消息，应该停止继续读取。具体原因可能是对端结束发送，也可能是取消、超时或网络异常，客户端最终需要结合 `OnDone(status)` 判断整个 RPC 的结果。
+
+------
+
+## 3.2 异步写入
+
+写入也是类似的。
+
+```
+StartWrite(&out_msg_);
+```
+
+gRPC 完成这次写操作后：
+
+```
+void OnWriteDone(bool ok) override
+{
+    if (ok) {
+        // 可以继续发送下一条消息
+    }
+}
+```
+
+这里有一个重要区别需要记住。
+
+**`OnWriteDone(true)` 表示当前写操作成功完成，消息缓冲区可以复用。它不能证明对端已经处理完这条消息。**
+
+例如，你向服务端发送了一个软件扫描请求。
+
+```
+Agent                                 Server
+  │                                      │
+  │ ──────── 扫描结果上报 ───────────────► │
+  │                                      │
+  │ OnWriteDone(true)                    │
+  │                                      │ 开始业务处理
+  │                                      │ 写入数据库
+  │                                      │
+  │ ◄──────── 业务确认 ACK ────────────── │
+```
+
+如果你需要确认对端业务已经执行成功，仍然需要设计业务层 ACK。
+
+这也正好对应上一节你提到的 `request_id + map` 机制。
+
+------
+
+# 四、双向流最重要的并发约束
+
+gRPC C++ Callback API 有一条必须遵守的规则。
+
+> **每条 RPC 流的每一端，同时最多允许一个在途读操作和一个在途写操作。**
+
+在途操作（In-flight Operation）指已经提交，但尚未收到对应完成回调的操作。
+
+## 4.1 哪些操作是允许的？
+
+```
+StartRead(&read_msg);
+StartWrite(&write_msg);
+```
+
+✅ 合法。
+
+```
+StartRead(&read_msg1);
+StartRead(&read_msg2);
+```
+
+❌ 非法，前一次读取还没完成。
+
+```
+StartWrite(&write_msg1);
+StartWrite(&write_msg2);
+```
+
+❌ 非法，前一次写入还没完成。
+
+```
+StartWrite(&write_msg1);
+
+void OnWriteDone(bool ok)
+{
+    if (ok) {
+        StartWrite(&write_msg2);
+    }
+}
+```
+
+✅ 合法，可以在完成回调内部直接启动下一次写入。
+
+```
+时间 ───────────────────────────────────────────►
+
+读方向   [──── Read 1 ────][── Read 2 ──][── Read 3 ──]
+
+写方向   [─ Write 1 ─][──── Write 2 ───][─ Write 3 ──]
+
+         ◄────── 读写可以同时进行 ──────►
+```
+
+## 4.2 结合实际实验理解
+
+今天的配套实验中，客户端发送三条请求，服务端每收到一条请求就回复两条消息。
+
+我已经运行了实验，下面是本次运行的客户端事件顺序，可以逐步观察读写操作和消息对象的使用状态。
+
+​    
+
+注意实验事件 `#11`。客户端已经开始发送第三条请求，此时第一次读取仍然没有完成。这就是全双工异步通信。
+
+## 4.3 为什么同一方向只允许一个在途操作？
+
+我们直接看 gRPC v1.72.0 的真实源码。
+
+在 [client_callback.h 第 620 行](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/support/client_callback.h#L620)，客户端流内部定义了以下成员。
+
+```
+grpc::internal::CallOpSet<
+    grpc::internal::CallOpSendInitialMetadata,
+    grpc::internal::CallOpSendMessage,
+    grpc::internal::CallOpClientSendClose>
+    write_ops_;
+
+grpc::internal::CallbackWithSuccessTag write_tag_;
+```
+
+以及：
+
+```
+grpc::internal::CallOpSet<
+    grpc::internal::CallOpRecvMessage<Response>>
+    read_ops_;
+
+grpc::internal::CallbackWithSuccessTag read_tag_;
+```
+
+你可以看到，每条流内部有独立的：
+
+- `write_ops_`
+- `write_tag_`
+- `read_ops_`
+- `read_tag_`
+
+读和写分别复用自己的操作对象。
+
+再看写入实现。
+
+```
+void Write(const Request* msg,
+           grpc::WriteOptions options) override
+{
+    // 省略部分逻辑
+
+    write_ops_.SendMessagePtr(msg, options);
+
+    callbacks_outstanding_.fetch_add(
+        1, std::memory_order_relaxed);
+
+    call_.PerformOps(&write_ops_);
+}
+```
+
+源码：[client_callback.h 第 482 行](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/support/client_callback.h#L482)
+
+如果前一次 `write_ops_` 还处于使用状态，应用又提交第二次写，就会破坏这个操作对象的状态。
+
+这里也体现了 gRPC 的一个设计选择：
+
+**框架维护有限的在途操作，应用层负责待发送消息的排队。**
+
+------
+
+# 五、应用层如何实现多线程异步发送？
+
+这是本节课第一个非常有实际工程价值的部分。
+
+假设你们的 Agent 有三个业务线程。
+
+```
+心跳线程 ──────────┐
+                  │
+告警线程 ──────────┼────► gRPC 双向流
+                  │
+任务执行线程 ──────┘
+```
+
+三个线程随时可能调用：
+
+```
+reactor->Send(msg);
+```
+
+显然不能在 `Send()` 内部直接无条件调用 `StartWrite()`。
+
+我们需要一个发送队列。
+
+## 5.1 核心成员变量
+
+```
+class AgentReactor
+    : public grpc::ClientBidiReactor<
+          AgentMessage, ServerMessage> {
+private:
+    std::mutex mutex_;
+
+    std::deque<AgentMessage> send_queue_;
+
+    bool writing_ = false;
+    bool stopping_ = false;
+
+    ServerMessage read_msg_;
+};
+```
+
+## 5.2 业务线程提交消息
+
+下面先看发送队列部分的示意实现。外部线程对 Reactor 的生命周期保护，稍后通过 Hold 补齐。
+
+```
+bool Send(AgentMessage msg)
+{
+    std::lock_guard lock(mutex_);
+
+    if (stopping_) {
+        return false;
+    }
+
+    send_queue_.push_back(std::move(msg));
+
+    TryStartWriteLocked();
+
+    return true;
+}
+```
+
+## 5.3 尝试启动写操作
+
+```
+void TryStartWriteLocked()
+{
+    if (writing_ || stopping_ || send_queue_.empty()) {
+        return;
+    }
+
+    writing_ = true;
+
+    StartWrite(&send_queue_.front());
+}
+```
+
+## 5.4 写完成后继续发送
+
+```
+void OnWriteDone(bool ok) override
+{
+    std::lock_guard lock(mutex_);
+
+    writing_ = false;
+
+    send_queue_.pop_front();
+
+    if (!ok) {
+        stopping_ = true;
+        return;
+    }
+
+    TryStartWriteLocked();
+}
+```
+
+假设三个线程连续提交 A、B、C 三条消息，整个队列的变化如下。
+
+```
+初始状态
+
+Queue = [ ]
+writing = false
+
+
+提交 A
+
+Queue = [ A ]
+          ↑
+      StartWrite
+writing = true
+
+
+提交 B、C
+
+Queue = [ A | B | C ]
+          ↑
+        写入中
+
+
+OnWriteDone(A)
+
+Queue = [ B | C ]
+          ↑
+      StartWrite
+
+
+OnWriteDone(B)
+
+Queue = [ C ]
+          ↑
+      StartWrite
+
+
+OnWriteDone(C)
+
+Queue = [ ]
+writing = false
+```
+
+对应课程源码：
+
+- [OnWriteDone() (line 130)](/D:/my_project/ArchDesign/step2/week-04-grpc/day-023-bidi-reactor/code/test_reactors.cpp#L130)
+- [maybeStartNextWriteLocked() (line 153)](/D:/my_project/ArchDesign/step2/week-04-grpc/day-023-bidi-reactor/code/test_reactors.cpp#L153)
+
+实际生产环境还应该增加队列长度或总字节数限制，否则发送速度长期低于生产速度，内存就会持续增长。这个问题会在 Day 26 流量控制中进一步讨论。
+
+------
+
+# 六、消息对象的生命周期管理
+
+这是今天最重要的 C++ 知识点。
+
+注意 `StartWrite` 的参数。
+
+```
+void StartWrite(const Request* msg);
+```
+
+为什么传递的是一个指针？
+
+这个指针指向的对象由谁释放？
+
+## 6.1 gRPC 对消息对象的约定
+
+gRPC 官方源码明确规定，调用方保留消息对象的所有权，并保证在 `OnWriteDone()` 被调用之前，消息不能被修改或删除。
+
+可以理解为一次临时借用。
+
+```
+应用持有消息对象
+       │
+       │ StartWrite(&msg)
+       ▼
+gRPC 正在使用消息
+       │
+       │ 禁止修改
+       │ 禁止析构
+       │ 禁止移动导致地址失效
+       │
+       ▼
+OnWriteDone(ok)
+       │
+       ▼
+应用可以重新使用或释放消息
+```
+
+注意，C++ 对象的所有权始终在应用层。
+
+[官方 StartWrite 契约](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/support/client_callback.h#L226)
+
+## 6.2 常见错误一：使用栈上的局部变量
+
+```
+void Send()
+{
+    AgentMessage msg;
+
+    msg.set_content("hello");
+
+    StartWrite(&msg);
+}
+```
+
+这段代码有什么问题？
+
+```
+线程 A                         gRPC 工作线程
+
+创建 msg
+    │
+StartWrite(&msg)
+    │
+函数返回
+    │
+msg 析构
+    │
+    │                         继续使用 msg
+    │                              ↑
+    │                          悬空指针
+```
+
+这是典型的异步对象生命周期错误。
+
+消息对象必须至少存活到写完成回调开始执行。
+
+## 6.3 常见错误二：直接修改正在发送的对象
+
+即使将消息对象改成成员变量，也不一定安全。
+
+```
+class AgentReactor {
+    AgentMessage msg_;
+
+    void Send()
+    {
+        msg_.set_content("hello");
+
+        StartWrite(&msg_);
+
+        msg_.set_content("world");  // 错误
+    }
+};
+```
+
+这里对象虽然还活着，但应用已经在 gRPC 允许复用之前修改了它。
+
+生命周期管理其实包含两个问题：
+
+1. 对象是否仍然存活。
+2. 当前是否允许访问和修改对象。
+
+`shared_ptr` 能帮助解决第一个问题，第二个问题仍然需要额外的同步和状态管理。
+
+## 6.4 常见错误三：vector 扩容
+
+这也是为什么前面我使用了 `std::deque`。
+
+假设使用下面的实现。
+
+```
+std::vector<AgentMessage> queue_;
+
+queue_.push_back(msg1);
+
+StartWrite(&queue_[0]);
+
+queue_.push_back(msg2);
+queue_.push_back(msg3);
+```
+
+如果此时 `vector` 发生扩容：
+
+```
+扩容前
+
+0x1000
+┌──────────┐
+│   msg1   │ ◄── gRPC 持有的地址
+└──────────┘
+
+
+扩容后
+
+0x2000
+┌──────────┬──────────┬──────────┐
+│   msg1   │   msg2   │   msg3   │
+└──────────┴──────────┴──────────┘
+
+0x1000 已释放
+   ↑
+gRPC 仍然持有旧地址
+```
+
+即使你的所有 `push_back` 都加了互斥锁，这个问题依然存在。
+
+因为异步运行时不会使用你业务代码中的互斥锁保护该指针。
+
+可以选择以下设计：
+
+| 容器                          | 是否适合此场景                           |
+| ----------------------------- | ---------------------------------------- |
+| `vector<Message>`             | 扩容可能导致地址失效                     |
+| `deque<Message>`              | 两端插入时已有元素引用保持有效           |
+| `list<Message>`               | 节点地址稳定                             |
+| `vector<unique_ptr<Message>>` | 扩容移动智能指针，堆上的消息地址保持稳定 |
+| 独立的 `current_write_` 成员  | 将正在发送的对象与待发送队列分离         |
+
+我个人比较推荐最后一种设计，尤其适用于业务逻辑复杂的长连接系统。
+
+```
+std::deque<AgentMessage> pending_;
+
+std::optional<AgentMessage> current_write_;
+```
+
+启动发送：
+
+```
+current_write_.emplace(
+    std::move(pending_.front())
+);
+
+pending_.pop_front();
+
+StartWrite(&current_write_.value());
+```
+
+发送完成：
+
+```
+void OnWriteDone(bool ok) override
+{
+    std::lock_guard lock(mutex_);
+
+    current_write_.reset();
+
+    // 根据 ok 和关闭状态决定是否发送下一条
+}
+```
+
+这样 `current_write_` 本身就可以表示当前是否有写操作在途，待发送队列也可以在取消时单独清理。
+
+## 6.5 读取缓冲区也存在相同的问题
+
+观察下面这段代码。
+
+```
+void OnReadDone(bool ok) override
+{
+    if (!ok) {
+        return;
+    }
+
+    thread_pool_.submit([this]() {
+        HandleMessage(read_msg_);
+    });
+
+    StartRead(&read_msg_);
+}
+```
+
+这个问题在实际业务开发中非常容易出现。
+
+业务线程池可能还没有开始处理上一条消息，gRPC 就已经开始向 `read_msg_` 写入下一条消息了。
+
+正确思路是让异步任务持有独立的消息对象。
+
+```
+void OnReadDone(bool ok) override
+{
+    if (!ok) {
+        return;
+    }
+
+    auto msg = std::move(read_msg_);
+
+    thread_pool_.submit(
+        [msg = std::move(msg)]() mutable {
+            HandleMessage(msg);
+        }
+    );
+
+    StartRead(&read_msg_);
+}
+```
+
+这里假设 `HandleMessage` 是独立函数，线程池任务不再依赖 Reactor 的 `this` 指针。
+
+如果任务仍然需要访问 Reactor，就涉及下一个更复杂的问题。
+
+------
+
+# 七、Reactor 对象自身的生命周期管理
+
+前面讨论了消息什么时候可以释放。
+
+现在我们讨论整个 Reactor 什么时候可以释放。
+
+假设服务端创建了一个 Reactor。
+
+```
+grpc::ServerBidiReactor<
+    AgentMessage, ServerMessage>*
+Session(grpc::CallbackServerContext* context)
+{
+    return new SessionReactor(context);
+}
+```
+
+这个对象会被 gRPC Runtime 持有指针，并用于派发异步回调。
+
+```
+                   SessionReactor
+                 ┌─────────────────┐
+                 │ read_msg_       │
+                 │ write_queue_    │
+                 │ mutex_          │
+                 │ session_state_  │
+                 └────────┬────────┘
+                          │
+        ┌─────────────────┼──────────────────┐
+        ▼                 ▼                  ▼
+   OnReadDone       OnWriteDone          OnCancel
+    线程 A             线程 B              线程 C
+```
+
+这里有一个非常重要的事实。
+
+**gRPC 允许同一个 Reactor 的多个普通回调并发执行。**
+
+例如：
+
+```
+OnReadDone(true);
+OnWriteDone(true);
+OnCancel();
+```
+
+可能由不同线程同时执行。
+
+所以不能假设一个 Reactor 永远绑定在某个特定线程上。
+
+这一点与 Muduo 中常见的 One Loop Per Thread 模型有明显区别。
+
+这也是前面发送队列需要互斥锁保护的原因。
+
+------
+
+## 7.1 调用 Finish 后可以立即释放对象吗？
+
+看下面的服务端代码。
+
+```
+void OnReadDone(bool ok) override
+{
+    if (!ok) {
+        Finish(grpc::Status::OK);
+
+        delete this;
+    }
+}
+```
+
+这是错误的。
+
+因为调用 `Finish()` 只是发起结束 RPC 的操作。
+
+此时可能还有：
+
+- 其他正在执行的普通回调。
+- 已经提交但尚未完成的读取。
+- 尚未返回的取消回调。
+- 运行时内部的完成操作。
+
+如果此时释放 Reactor，就可能发生 Use After Free。
+
+## 7.2 正确的释放时机：OnDone
+
+```
+void OnDone() override
+{
+    delete this;
+}
+```
+
+这也是 gRPC 官方示例中经常出现的写法。
+
+`OnDone()` 具备几个重要保证：
+
+- 每次 RPC 最终只调用一次。
+- 调用前其他 Reactor 回调已经执行完成。
+- 不会与同一 Reactor 的其他 gRPC 回调并发。
+- gRPC 在调用它之后不会再访问该 Reactor。
+
+因此，对于由 `new` 创建、采用自销毁模式且没有外部悬空引用的服务端 Reactor，可以在这里执行 `delete this`。
+
+当然，如果对象由外部 RAII 容器管理，就应当在这里通知所有者完成释放，不能再自行 `delete this`。
+
+课程中的实现：[FanoutEchoServerReactor::OnDone() (line 81)](/D:/my_project/ArchDesign/step2/week-04-grpc/day-023-bidi-reactor/code/test_reactors.cpp#L81)
+
+------
+
+# 八、深入源码：gRPC 如何保证 OnDone 的安全性？
+
+这一部分是我认为今天最值得学习的架构设计。
+
+我们看真实的 gRPC C++ 源码。
+
+在 [client_callback.h 第 641 行](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/support/client_callback.h#L640)，存在这样一个成员变量。
+
+```
+std::atomic<intptr_t> callbacks_outstanding_{3};
+```
+
+它是一个原子计数器。
+
+初始值为 3，对应预先登记的启动操作、`StartCall` 和最终状态操作。
+
+之后每次提交异步读写操作，都会增加计数。
+
+```
+callbacks_outstanding_.fetch_add(
+    1,
+    std::memory_order_relaxed
+);
+```
+
+### 8.1 写完成后如何处理？
+
+观察 [client_callback.h 第 560 行](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/support/client_callback.h#L560)。
+
+```
+reactor_->OnWriteDone(ok);
+
+MaybeFinish(/*from_reaction=*/true);
+```
+
+读取完成也是类似的。
+
+```
+reactor_->OnReadDone(ok);
+
+MaybeFinish(/*from_reaction=*/true);
+```
+
+注意这两行代码的**执行顺序**。
+
+先执行用户回调，等用户回调返回后，再尝试减少计数。
+
+为什么？
+
+假设反过来写。
+
+```
+MaybeFinish();
+
+reactor_->OnWriteDone(ok);
+```
+
+如果此次减计数刚好使计数器归零：
+
+```
+线程 A                         线程 B
+
+计数器减为0
+    │
+    ├────────────────────────► OnDone()
+    │                             │
+    │                          delete this
+    │
+OnWriteDone()
+    │
+访问已经析构的对象
+```
+
+这种时序就会产生严重的生命周期错误。
+
+所以，**一个异步操作的生命周期不仅要覆盖 I/O 完成，还必须覆盖对应的用户回调执行过程。**
+
+### 8.2 MaybeFinish 的内部实现
+
+真实源码经过简化后：
+
+```
+void MaybeFinish(bool from_reaction)
+{
+    if (callbacks_outstanding_.fetch_sub(
+            1,
+            std::memory_order_acq_rel) == 1) {
+
+        grpc::Status status =
+            std::move(finish_status_);
+
+        auto* reactor = reactor_;
+
+        // 清理内部调用资源
+
+        reactor->OnDone(status);
+    }
+}
+```
+
+完整源码：[MaybeFinish 第 589 行](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/support/client_callback.h#L589)
+
+实际实现还会根据是否处于回调线程，决定直接执行 `OnDone` 或将其提交给执行器。
+
+这里：
+
+```
+fetch_sub(1) == 1
+```
+
+表示当前线程是最后一个释放计数的线程。
+
+举一个简化示例，假设只剩三个待完成事项。
+
+```
+初始 outstanding = 3
+
+线程 A：读完成
+        OnReadDone()
+        outstanding 3 → 2
+
+线程 B：收到最终状态
+        outstanding 2 → 1
+
+线程 C：写完成
+        OnWriteDone()
+        outstanding 1 → 0
+                    │
+                    ▼
+                 OnDone()
+                    │
+                    ▼
+                  析构
+```
+
+即使三个线程同时执行 `fetch_sub()`，也只有一个线程能够观察到旧值为 1。
+
+这就是利用原子计数实现唯一终结回调的经典设计。
+
+你应该也能联想到 `shared_ptr` 控制块中的引用计数机制。
+
+------
+
+# 九、AddHold 与 RemoveHold 解决什么问题？
+
+上面的计数器可以跟踪 gRPC 已知的异步操作。
+
+但是如果还有一个外部业务线程呢？
+
+例如：
+
+```
+auto* reactor = new AgentReactor();
+
+reactor->StartCall();
+
+thread_pool.submit([reactor]() {
+    auto result = ScanAllFiles();
+
+    reactor->Send(result);
+});
+```
+
+假设扫描需要 10 秒，但是服务端在第 1 秒就结束了 RPC。
+
+```
+时间        gRPC 线程                 业务线程
+
+0s         StartCall                 开始扫描
+
+1s         收到结束状态
+           OnDone()
+           delete this
+
+2s                                   正在扫描
+
+...
+
+10s                                  扫描完成
+                                     reactor->Send()
+                                           ↑
+                                       悬空指针
+```
+
+gRPC 并不知道还有一个外部任务持有 Reactor 指针。
+
+这时候客户端就需要使用 Hold 机制。
+
+## 9.1 AddHold
+
+正确的顺序是先将 Reactor 绑定到 Stub，再增加 Hold，最后启动调用。
+
+```
+stub->async()->Session(&context_, this);
+
+AddHold();
+
+StartRead(&read_msg_);
+
+StartCall();
+```
+
+`AddHold()` 必须在 `StartCall()` 之前完成。
+
+它向 gRPC 声明，外部执行路径将来还可能在这个 Reactor 上发起操作。
+
+## 9.2 RemoveHold
+
+当外部生产线程已经结束，并确定以后不会再访问 Reactor 时：
+
+```
+reactor->RemoveHold();
+
+// 此后不要再访问 reactor
+```
+
+这一次调用可能使整个 RPC 满足最终清理条件。
+
+真实源码非常简单。
+
+```
+void AddHold(int holds) override
+{
+    callbacks_outstanding_.fetch_add(
+        holds,
+        std::memory_order_relaxed);
+}
+
+void RemoveHold() override
+{
+    MaybeFinish(/*from_reaction=*/false);
+}
+```
+
+源码：[client_callback.h 第 530 行](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/support/client_callback.h#L530)
+
+你会发现，Hold 直接复用了前面讲过的原子计数器。
+
+这是一个很巧妙的设计。
+
+```
+             callbacks_outstanding_
+                        │
+        ┌───────────────┼────────────────┐
+        ▼               ▼                ▼
+    异步读写操作      RPC 启动与结束       外部 Hold
+        │               │                │
+        └───────────────┼────────────────┘
+                        │
+                   全部释放
+                        ▼
+                     OnDone
+```
+
+### 9.3 今天的实验结果
+
+课程中专门设计了一个服务端提前结束的场景。
+
+客户端调用 `AddHold()`，服务端快速返回 `PERMISSION_DENIED`，外部线程在约 60ms 后才释放 Hold。
+
+本次实际运行结果：
+
+```
+[at 35ms]
+server_finished=1
+holds=1
+client_on_done=0
+```
+
+虽然服务端已经结束，但是客户端的 `OnDone()` 尚未执行。
+
+释放之后：
+
+```
+[after RemoveHold]
+client_on_done=1
+status=PERMISSION_DENIED
+```
+
+源码：[bidi_scenarios.cpp 第 81 行 (line 81)](/D:/my_project/ArchDesign/step2/week-04-grpc/day-023-bidi-reactor/code/bidi_scenarios.cpp#L81)
+
+这里需要注意三个问题：
+
+- Hold 仅用于客户端 Reactor。
+- Hold 不会阻止 RPC 网络层结束，也不能保证后续发送成功。
+- 每个 Hold 都必须释放，包括异常、取消和提前返回路径。
+
+如果外部线程一直等待 `OnDone()` 通知自己退出，同时 `OnDone()` 又在等待这个线程调用 `RemoveHold()`，就会形成循环等待。
+
+------
+
+# 十、取消与销毁过程中最容易出现的竞态
+
+现在考虑一个更复杂的场景。
+
+服务端正在发送一条消息：
+
+```
+StartWrite(&response_);
+```
+
+与此同时，客户端调用：
+
+```
+context.TryCancel();
+```
+
+服务端可能收到：
+
+```
+OnCancel();
+```
+
+那么能否在这里直接结束？
+
+```
+void OnCancel() override
+{
+    Finish(grpc::Status::CANCELLED);
+}
+```
+
+这里有一个容易忽略的前提。
+
+**服务端的 `Finish()` 也属于写方向的终结操作，存在尚未完成的普通写操作时，不能直接调用 `Finish()`。**
+
+官方的 [C++ Callback FAQ 第 24 条](https://grpc.io/docs/languages/cpp/best_practices/) 明确说明了这一限制。
+
+同时，服务端即使收到 `OnCancel()`，仍然需要最终调用一次 `Finish()`。
+
+## 10.1 我在课程实验中发现的一个问题
+
+当前课程代码 [test_reactors.cpp 第 94 行 (line 94)](/D:/my_project/ArchDesign/step2/week-04-grpc/day-023-bidi-reactor/code/test_reactors.cpp#L94) 的逻辑是：
+
+```
+if (!finish_called_ &&
+    (cancelled_ ||
+     (read_closed_ &&
+      !write_in_flight_ &&
+      write_queue_.empty()))) {
+
+    finish_called_ = true;
+
+    Finish(...);
+}
+```
+
+你可以看出，只要 `cancelled_ == true`，就可以绕过 `write_in_flight_` 的判断。
+
+我额外构造了一个测试，在服务端写操作尚未完成时触发客户端取消。
+
+实际输出：
+
+```
+#8   server StartWrite
+#12  client TryCancel
+#14  server OnCancel
+#15  server Finish
+#17  server OnWriteDone(false)
+#18  server OnDone
+#19  server ReactorDestroyed
+```
+
+课程模拟运行时允许这种顺序，但真实 gRPC 的 API 契约要求避免这种情况。
+
+## 10.2 更合理的结束判断
+
+在本实验的状态模型下，可以将结束条件调整为：
+
+```
+void MaybeFinishLocked()
+{
+    if (finish_called_) {
+        return;
+    }
+
+    if (write_in_flight_) {
+        return;
+    }
+
+    if (cancelled_) {
+        finish_called_ = true;
+
+        Finish(grpc::Status::CANCELLED);
+        return;
+    }
+
+    if (read_closed_ && write_queue_.empty()) {
+        finish_called_ = true;
+
+        Finish(grpc::Status::OK);
+    }
+}
+```
+
+然后由三个回调共同推动结束状态。
+
+```
+OnReadDone(false)
+    └── MaybeFinishLocked()
+
+OnWriteDone(ok)
+    └── MaybeFinishLocked()
+
+OnCancel()
+    └── MaybeFinishLocked()
+```
+
+我在临时副本中修改判断条件后，再次运行了相同场景。
+
+```
+#8   server StartWrite
+#12  client TryCancel
+#14  server OnCancel
+#15  server OnWriteDone(false)
+#16  server Finish
+#17  server OnDone
+#18  server ReactorDestroyed
+```
+
+这样正在发送的消息就可以先安全结束，再执行 RPC 的终结操作。
+
+对于完整生产实现，还需要处理独立的写失败路径，并保证外部业务任务已经停止发起新操作。
+
+------
+
+# 十一、将今天的内容迁移到实际项目
+
+假设让你自己设计一个类似 gRPC 的异步通信框架。
+
+现在应该可以抽象出以下核心结构。
+
+```
+class AsyncSession {
+private:
+    // 读写状态保护
+    std::mutex mutex_;
+
+    // 接收缓冲
+    Message read_buffer_;
+
+    // 等待发送的消息
+    std::deque<Message> pending_;
+
+    // 正在发送的消息
+    std::optional<Message> current_write_;
+
+    // 生命周期计数
+    std::atomic<int> outstanding_;
+
+    // 关闭状态
+    bool read_closed_ = false;
+    bool cancelled_ = false;
+    bool finish_called_ = false;
+};
+```
+
+这里实际上管理了三种不同的生命周期。
+
+| 生命周期       | 开始               | 结束          |
+| -------------- | ------------------ | ------------- |
+| 单条读取消息   | `StartRead`        | `OnReadDone`  |
+| 单条发送消息   | `StartWrite`       | `OnWriteDone` |
+| 整个 RPC 对象  | 创建并绑定 Reactor | `OnDone`      |
+| 客户端外部操作 | `AddHold`          | `RemoveHold`  |
+
+再结合上一节学习的请求 ID 映射机制，一个完整的异步 RPC 会话可以同时具备：
+
+```
+AsyncSession
+    │
+    ├── RequestMap           请求与业务响应关联
+    ├── ReadBuffer           接收消息
+    ├── WriteQueue           发送排队
+    ├── CurrentWrite         在途消息
+    ├── CallbackExecutor     回调调度
+    ├── OutstandingCounter   生命周期管理
+    └── SessionState         取消与关闭管理
+```
+
+这些模块解决的是不同维度的问题。
+
+------
+
+# 十二、本节课总结
+
+今天最需要掌握的是六条规则。
+
+1. **每条流可以同时存在一个在途读和一个在途写。**
+2. **同一方向的连续操作通过完成回调串联。**
+3. **消息缓冲区必须存活到对应的完成回调，期间不能违规修改。**
+4. **普通回调之间允许并发，需要保护共享状态。**
+5. **客户端外部异步操作通过 Hold 纳入生命周期管理。**
+6. **`OnDone` 是整个 Reactor 最终清理的安全时机。**
+
+本次我在 WSL 中运行了课程原有的三组实验，全部通过。额外的取消竞态实验也已验证。实验使用课程自建的 C++20 模拟运行时，真实 gRPC 行为通过 v1.72.0 上游源码及官方契约核对。发现的取消时序问题仅在临时副本中进行了验证，没有修改仓库代码。
+
+------
+
+## 最后留给你一个更深入的 C++ 设计问题
+
+假设你来设计这个异步框架，你可能会想到：
+
+```
+class Session :
+    public std::enable_shared_from_this<Session>
+{
+public:
+    void StartAsyncTask()
+    {
+        auto self = shared_from_this();
+
+        thread_pool.submit([self]() {
+            self->DoSomething();
+        });
+    }
+};
+```
+
+这样每个异步任务都持有一个 `shared_ptr`，只要还有任务没有执行完，对象就不会析构。
+
+那么问题来了。
+
+**既然 `shared_ptr` 已经能够管理异步对象的生命周期，为什么 gRPC 还要自己实现 `callbacks_outstanding_`、`AddHold()`、`RemoveHold()` 和 `OnDone()` 这一整套机制？**
+
+这里涉及一个比引用计数更深层的架构问题——**对象的内存生命周期与业务操作的生命周期，究竟有什么区别？**

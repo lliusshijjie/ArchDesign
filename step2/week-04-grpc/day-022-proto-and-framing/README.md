@@ -1,254 +1,998 @@
----
-day: "22"
-week: 4
-delivered_on: "2026-12-16"
-title: "Proto 接口与消息成帧"
-tool: "gRPC v1.72.0"
-source:
-  - "include/grpcpp/impl/serialization_traits.h: SerializationTraits"
-  - "include/grpcpp/support/proto_buffer_writer.h: ProtoBufferWriter"
-  - "include/grpcpp/support/proto_buffer_reader.h: ProtoBufferReader"
-  - "src/core/ext/transport/chttp2/transport/frame_data.cc: grpc_chttp2_data_parser_parse, grpc_chttp2_encode_data"
-  - "src/core/ext/transport/chttp2/transport/parsing.cc: grpc_chttp2_perform_read"
-  - "src/core/ext/transport/chttp2/transport/writing.cc: grpc_chttp2_begin_write"
-patterns:
-  - "用 5 字节 Length-Prefixed Message (1B Compressed-Flag + 4B BE Length) 弥补 Protobuf 不自界定消息边界的缺陷"
-  - "严格隔离三层边界：TCP 读块 != HTTP/2 9B 帧边界 != 5B LPM 消息边界"
-  - "在读完 5 字节 LPM 头后立即校验压缩协商与 max_message_bytes，超限零缓冲拒绝"
-  - "流结束 (END_STREAM) 时检查半截 LPM 头或残缺载荷，拒绝静默吞掉截断消息"
-prerequisites:
-  - "Week 04 导读"
-  - "Day 10 输入 Buffer 与 TCP 消息分帧"
-estimated_minutes: 105
-primary_language: "C++20"
-environment: "Linux / WSL2"
----
+# Day 22 · gRPC 第一课：Proto 接口与消息成帧
 
-# Day 22 · Proto 接口与消息成帧
+对应课程：[Day 22 · Proto 接口与消息成帧](/D:/my_project/ArchDesign/step2/week-04-grpc/day-022-proto-and-framing/README.md)
 
-> gRPC 在应用消息与 HTTP/2 传输层之间插入了一层极薄却不可或缺的 **5 字节 Length-Prefixed Message（LPM）** 协议头：Protobuf 线格式本身没有长度边界（连全默认字段都可以编码成 0 字节），而 HTTP/2 `DATA` 帧只负责按窗口和 `MAX_FRAME_SIZE` 切分字节流；因此 1 条 Protobuf 消息可能横跨多个 `DATA` 帧，1 个 `DATA` 帧也可能合并多条 LPM，甚至把下一条消息的 5 字节头拆成两半。
+今天我们先解决一个最基础的问题。
 
-## 0. 工程问题与运行前预测
+**当你调用一次 gRPC 接口时，一个 C++ 对象是如何变成网络上的一串二进制数据，又如何在另一台机器上还原成对象的？**
 
-将 Protobuf 直接跑在 HTTP/2 上时，若开发者混淆了“消息”“LPM 帧”和“HTTP/2 DATA 帧”的边界，上线后最常出现三类隐蔽缺陷：
+这节课主要涉及四个知识点。
 
-1. **以为 1 个 HTTP/2 `DATA` 帧 = 1 条 Protobuf 消息**：一旦单个请求超过 `SETTINGS_MAX_FRAME_SIZE`（默认 16 KiB）或因流控窗口被切分，或者同一流连续快速发送多条小消息被合并进同一个 `DATA` 帧，接收端按帧直接 `ParseFromArray()` 就会出现半包解析失败或合并覆盖旧消息；
-2. **忽略全默认字段的 0 字节 proto3 消息**：如果解帧器把 `msg_len == 0` 当成“需要等负载字节”或者用 `payload.empty()` 判断是否还没读完，零字节的合法 proto3 消息（如心跳空结构体）就会永远卡在缓冲区里；
-3. **先分配大缓冲再检验大小，或截断时静默丢尾包**：遇到声明 2 GiB 的恶意长度头直接 `reserve(len)` 触发 OOM；或在收到对端 `END_STREAM` 时没有核对残余字节，把截断到一半的请求当成正常结束。
+- Protobuf 如何实现序列化。
+- gRPC 为什么需要额外的 5 字节消息头。
+- HTTP/2 如何传输和复用消息。
+- 接收端如何通过状态机还原完整消息。
 
-今天通过 `socketpair` 真实字节流上的三层拆解实验，**对照消息、长度前缀和 HTTP/2 DATA 帧的边界**，回答四个具体问题：
+------
 
-1. 为什么两段合法的 Protobuf 字节串直接拼接后还能“正常解码”，结果却把第一条消息静默吞掉？
-2. 5 字节 LPM 头和 9 字节 HTTP/2 `DATA` 帧头分别保护谁的边界？当两者与底层 TCP `recv` 块全部错位时，状态机如何无损还原？
-3. 同一条 HTTP/2 连接上，Stream 1 被打成“半截 LPM 头”时，插入另一条带 `PADDED` 标志的 Stream 3 帧会不会串台？
-4. 在 `max_message_bytes`、未协商压缩标记以及 `END_STREAM` 半截尾包三种边界故障下，解帧器应在哪一步拦截？
+## 一、从一个实际业务需求开始
 
-### 运行前预测
+假设现在需要开发一个订单系统，客户端需要持续向服务端上报订单事件。
 
-- **预测 1（跨帧拆分与 5B LPM 头撕裂）**：将 58B 和 20B 两份 `OrderEvent` 直接拼接解码时，第二条的 `seq=102` 会覆盖第一条的 `seq=101`；而封装成 63B + 25B（共 88B）LPM 并按 `max_frame_size=16` 切成 6 个 `DATA` 帧后，`DATA#4`（第 5 个帧 `frame#5`）在交付完第一条消息后会刚好剩下 **1 字节**（第二条消息的 `Compressed-Flag`），直到 `frame#7` 结束才凑齐 2 条完整消息且残余归零。
-- **预测 2（多帧合并、0B proto3 与流间隔离）**：在同一个 Stream 1 `DATA` 帧内塞入 3 条完整 LPM（含 1 条全默认 0B proto3 消息）外加第 4 条的 3 字节 LPM 头，读完该帧后应立刻产出 **3 条**消息并保留 `pending_lpm=3B`；中间穿插 Stream 3 带 `pad_length=5` 的 `PADDED DATA` 帧不会干扰 Stream 1 状态，最后 Stream 1 `DATA#2` 到齐后产出全部 4 条消息。
-- **预测 3（提前拒绝与截断报错）**：`Compressed-Flag=1` 开启协商时可将重复载荷 LPM 从 114B 压至 33B，关闭协商则报错 `INTERNAL(compression_not_negotiated)`；声明 512B 超过 `max=64` 时应在读完 5B 头当场失败（`RESOURCE_EXHAUSTED`），峰值缓冲不超过 **5 字节**；声明 20B 只到 9B 即遇 `END_STREAM` 时必须返回截断错误。
+我们先定义一个 C++ 结构体。
 
-## 1. 架构设计：Protobuf、5B LPM 与 9B HTTP/2 DATA 帧的三层边界
-
-```mermaid
-flowchart LR
-    subgraph 应用消息层["1. Protobuf Wire（无自界定长度）"]
-        M1["OrderEvent #1 (58B)\nTag+Varint / LengthDelim"]
-        M2["OrderEvent #2 (20B)\n或 0B 默认 proto3"]
-    end
-    subgraph gRPC分帧层["2. gRPC LPM（5B 长度前缀）"]
-        L1["[Flag=0 | Len=58] + 58B"]
-        L2["[Flag=0 | Len=20] + 20B"]
-    end
-    subgraph HTTP2传输层["3. HTTP/2 9B 帧 + TCP 读块"]
-        D1["DATA #1 (16B)"]
-        D2["DATA #2 (16B)"]
-        D3["DATA #3 (16B)"]
-        D4["DATA #4 (15B尾 + 1B L2头)"]
-        D5["DATA #5 (4B L2头 + 12B体)"]
-        D6["DATA #6 (8B尾, END_STREAM)"]
-    end
-    M1 --> L1
-    M2 --> L2
-    L1 --> D1
-    L1 --> D2
-    L1 --> D3
-    L1 --> D4
-    L2 --> D4
-    L2 --> D5
-    L2 --> D6
+```
+struct OrderEvent {
+    uint64_t seq;           // 订单序号
+    std::string symbol;     // 交易品种
+    int64_t price_ticks;    // 价格
+    std::string payload;    // 附加数据
+};
 ```
 
-各层结构的所有权与生命周期边界：
+客户端创建两个订单。
 
-| 层次 | 帧头开销 | 负责切分 / 保护的对象 | 状态归属 | 越界或截断时的处理 |
-|---|---|---|---|---|
-| Protobuf 线格式 | 变长 Tag + Varint（无消息总长） | 单条消息内部字段编号与类型 | 消息序列化/反序列化瞬态 | 直接拼接两消息会被合并覆盖，无法自检截断 |
-| gRPC LPM 层 | 5 字节（1B `Compressed-Flag` + 4B BE `Length`） | 在单条 Stream 字节流上切出一条条完整消息 | 每条 Stream 独占一个 `LpmDeframer` | 读完 5B 头立刻检查 `Flag` 与 `max_message_bytes`；`END_STREAM` 检查残余 |
-| HTTP/2 Frame 层 | 9 字节（24b `Length` + 8b `Type` + 8b `Flags` + 31b `StreamID`） | 多条并发 Stream 复用同一条 TCP 连接；受 `max_frame_size` 和流控限制 | 整条连接独占 `Http2ConnectionDemuxer` | 帧长超限报 `FRAME_SIZE_ERROR`；`PADDED` 无效报 `PROTOCOL_ERROR` |
-| TCP `socketpair` | 无应用层边界 | 内核字节流分片与粘包（实验中刻意使用 4B~7B `recv` 块） | 内核收发缓冲区 | 任何长度的短读都由上层状态机平滑拼接 |
-
-## 2. 上游 gRPC 源码走读（`v1.72.0`）
-
-对应实现集中在以下六个核心文件（固定参考 [`v1.72.0`](https://github.com/grpc/grpc/releases/tag/v1.72.0)）：
-
-1. **C++ Protobuf 序列化与零拷贝粘合**：
-   - [`include/grpcpp/impl/serialization_traits.h`](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/impl/serialization_traits.h) 定义 `SerializationTraits<Message>` 模板钩子，负责在 C++ 对象与底层 `ByteBuffer`（slice buffer）之间转换；
-   - [`include/grpcpp/support/proto_buffer_writer.h`](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/support/proto_buffer_writer.h) 与 [`include/grpcpp/support/proto_buffer_reader.h`](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/support/proto_buffer_reader.h) 分别实现 `ZeroCopyOutputStream` 与 `ZeroCopyInputStream`，让 Protobuf 序列化/反序列化直接读写核心的 `grpc_slice_buffer` 切片链，避免先拼整块连续 `std::string` 再拷贝。
-2. **HTTP/2 帧头解析与连接调度**：
-   - [`src/core/ext/transport/chttp2/transport/parsing.cc`](https://github.com/grpc/grpc/blob/v1.72.0/src/core/ext/transport/chttp2/transport/parsing.cc) 负责从 TCP 读取切片、解析 9 字节 HTTP/2 帧头并按帧类型与 `stream_id` 派发给对应流；
-   - [`src/core/ext/transport/chttp2/transport/writing.cc`](https://github.com/grpc/grpc/blob/v1.72.0/src/core/ext/transport/chttp2/transport/writing.cc) 在 `grpc_chttp2_begin_write()` 中把待发送流的切片按 `MAX_FRAME_SIZE` 与流控配额装入 HTTP/2 `DATA` 帧写网。
-3. **DATA 帧解包与 gRPC 消息定界**：
-   - [`src/core/ext/transport/chttp2/transport/frame_data.cc`](https://github.com/grpc/grpc/blob/v1.72.0/src/core/ext/transport/chttp2/transport/frame_data.cc) 剥离 HTTP/2 `DATA` 帧（含 `PADDED`）后，在 `grpc_chttp2_data_parser_parse` 里解析 5 字节 LPM 前缀（`Compressed-Flag` + 4B 大端长度），凑齐整条消息后才向上交付，并在 `END_STREAM` 时捕获半截消息错误。
-
-### 同步核对上游符号的检索命令
-
-```bash
-rg -n "SerializationTraits|ProtoBufferWriter|ProtoBufferReader" \
-  include/grpcpp/impl/serialization_traits.h \
-  include/grpcpp/support/proto_buffer_writer.h \
-  include/grpcpp/support/proto_buffer_reader.h
-rg -n "grpc_chttp2_data_parser_parse|grpc_chttp2_encode_data" \
-  src/core/ext/transport/chttp2/transport/frame_data.cc
-rg -n "grpc_chttp2_begin_write" src/core/ext/transport/chttp2/transport/writing.cc
+```
+OrderEvent a{101, "BTC-USDT", -425, "hello"};
+OrderEvent b{102, "ETH-USDT", 880, "ok!"};
 ```
 
-### 可迁移的 5 项工程手法
+如果使用之前学习过的 Muduo，你可能会考虑这样发送。
 
-1. **协议分层只解决自己那一层的边界**：Protobuf 只管字段编解码；LPM 只管单流里的消息定界；HTTP/2 帧头只管连接级多路复用。各层之间绝不假设帧大小对齐。
-2. **长度头校验前置（Header-First Admission）**：在刚读满固定 5 字节长度头、还没有为载荷分配大块内存前，第一时间检查 `max_message_bytes` 和压缩标记，把恶意大包或协议错包挡在内存放大之前。
-3. **显式处理零长度载荷边界**：`msg_len == 0` 在很多协议（如 proto3 全默认消息、空心跳）里是合法的；解析状态机必须在读完长度头后立刻交付，不能落入“等下一字节触发”的死状态。
-4. **流级解帧状态必须按 `stream_id` 隔离**：HTTP/2 允许不同 Stream 的 `DATA` 帧交错到达，因此半截 LPM 头和未完载荷缓冲必须放在 `Http2StreamState` 内，而不能放在连接级缓冲里。
-5. **用 `END_STREAM` 作为截断完整性守门员**：当流收到结束标记时，只要还留有 1~4 字节头部或半截载荷，都说明发生了写端崩溃或链路截断，必须显式返回错误。
+```
+conn->send(&a, sizeof(a));
+```
 
-### 不适用边界（反例）
+显然这里存在问题。
 
-- **单消息极简 UDP 报文或自带固定分隔符的文本行协议**：如果底层报文天然有边界（如 UDP datagram，一包即一请求）且没有流式多消息拼接需求，额外再包一层 5 字节 LPM 与 9 字节 HTTP/2 帧头纯属冗余开销。
-- **需要把整块原始字节流当成非结构化文件传输的协议**：对于动辄数 GiB 的单一 blob 下载，HTTP/1.1 或原生 HTTP/2 `DATA` 流直接流式消费更合理，不应该强行把整个大文件装进单条受 `max_message_bytes` 限制的 Protobuf LPM 消息里。
+`std::string` 内部可能包含指针、长度、容量等信息，直接发送结构体的内存，并不能让另一个进程正确还原字符串。
 
-## 3. 故障定位表与 PR 评审练习
+另外还有：
 
-### 第一断点定位表
+- 不同平台的字节序。
+- 结构体内存对齐。
+- 不同编译器的对象布局。
+- 不同语言的数据类型。
+- 新旧版本字段兼容。
 
-| 故障现象 | 第一断点检查点 | 常见根因 | 修复方向 |
-|---|---|---|---|
-| 发了一条全默认字段的 proto3 消息，对端一直等不到回调直到超时 | `LpmDeframer::feedBytes()` 读满 5B 头分支 | 进入 `kReadingPayload` 时没判 `msg_len == 0`，状态机在等不存在的载荷字节 | 读满 5B 头后若 `msg_len == 0` 直接交付空消息并重置为 `kReadingHeader` |
-| 两条消息粘在一起发送，对端只收到第二条（第一条字段神秘丢失） | 发送/接收链路是否缺失 `encodeLpm` / `LpmDeframer` | 直接拼接了两段裸 Protobuf 字节后整体传给 `ParseFromString()`，同号标量字段后者覆盖前者 | 所有消息必须经 5 字节 LPM 封装和 `LpmDeframer` 逐条切出后再反序列化 |
-| 客户端发送一个大数字长度头就把服务端内存打爆 OOM | `LpmDeframer::feedBytes()` 解析 `msg_len` 处 | 没有先检查 `msg_len > max_message_bytes`，或直接 `payload_buf_.resize(msg_len)` 预分配 | 读满 5B 头立刻拦截超限并返回 `RESOURCE_EXHAUSTED`，禁止提前按声明值分配 |
-| 开了 HTTP/2 多路复用后，Stream 1 半包被 Stream 3 的数据插队拼坏 | `Http2ConnectionDemuxer::dispatchFrame()` | 把 `LpmDeframer` 错放在连接级对象上，所有 `stream_id` 共用同一个缓冲区 | 为每个 `stream_id` 维护独立的 `Http2StreamState` 与 `LpmDeframer` |
+因此，我们首先需要解决**对象如何转换为双方都能理解的字节序列**。
 
-### PR 变更评审练习
+这就是序列化。
 
-假设同事在重构 `LpmDeframer::onEndStream()` 和 `feedBytes()` 时提交了如下修改：
+而 gRPC 默认使用的序列化方案就是 **Protobuf**。
 
-```cpp
-LpmStatus LpmDeframer::onEndStream() {
-    // 连接都要关了，缓冲区里没凑齐的半截字节直接清空省内存
-    header_len_ = 0;
-    payload_buf_.clear();
-    state_ = State::kReadingHeader;
+------
+
+## 二、Protobuf 是如何工作的？
+
+### 2.1 定义通信协议
+
+我们创建一个 `order.proto` 文件。
+
+```
+syntax = "proto3";
+
+message OrderEvent {
+    uint64 seq = 1;
+    string symbol = 2;
+    sint64 price_ticks = 3;
+    bytes payload = 4;
+}
+
+message UploadResult {
+    uint64 count = 1;
+}
+
+service OrderService {
+    rpc Upload(stream OrderEvent)
+        returns (UploadResult);
+}
+```
+
+这里出现了两种重要定义。
+
+| 关键字    | 作用                 | 类比 C++ |
+| --------- | -------------------- | -------- |
+| `message` | 定义数据结构         | `struct` |
+| `service` | 定义服务接口         | 接口类   |
+| `rpc`     | 定义远程调用方法     | 成员函数 |
+| `stream`  | 表示连续发送多条消息 | 流式读写 |
+
+注意下面这一行。
+
+```
+uint64 seq = 1;
+```
+
+这里的 `1` 是**字段编号**，用于在二进制数据中标识这个字段。
+
+它也解释了为什么 Protobuf 能够支持一定程度的协议演进。
+
+例如新版本增加字段。
+
+```
+message OrderEvent {
+    uint64 seq = 1;
+    string symbol = 2;
+    sint64 price_ticks = 3;
+    bytes payload = 4;
+    string username = 5;  // 新增字段
+}
+```
+
+旧版本能够跳过自己不认识的字段。已经投入使用的字段编号则应保持稳定，删除后的编号也不应随意复用。
+
+### 2.2 自动生成 C++ 代码
+
+通过 `protoc` 和 gRPC 插件，可以生成以下文件。
+
+```
+order.proto
+    │
+    ├── order.pb.h
+    ├── order.pb.cc
+    │
+    ├── order.grpc.pb.h
+    └── order.grpc.pb.cc
+```
+
+前两个负责消息类型和序列化，后两个负责 RPC 接口。
+
+生成代码后，业务层可以这样使用 Protobuf。
+
+```
+OrderEvent event;
+
+event.set_seq(101);
+event.set_symbol("BTC-USDT");
+event.set_price_ticks(-425);
+
+std::string bytes;
+
+// 序列化
+event.SerializeToString(&bytes);
+```
+
+接收端则可以这样还原。
+
+```
+OrderEvent event;
+
+if (event.ParseFromString(bytes)) {
+    std::cout << event.seq();
+    std::cout << event.symbol();
+}
+```
+
+在正常的 gRPC 调用中，这些序列化和反序列化操作由框架自动完成。
+
+------
+
+## 三、深入理解 Protobuf 的二进制格式
+
+这一部分是今天第一个重点。
+
+为了便于理解，我们先把消息简化到只有一个字段。
+
+```
+message OrderEvent {
+    uint64 seq = 1;
+}
+```
+
+创建一个对象。
+
+```
+OrderEvent event;
+event.set_seq(101);
+```
+
+你猜一下，序列化后占多少字节？
+
+`uint64_t` 在 C++ 中占 8 字节。
+
+但这里 Protobuf 序列化后只占 **2 字节**。
+
+```
+08 65
+```
+
+我已经用本机的 Protobuf 库实际验证了这个结果。
+
+### 3.1 第一个字节代表什么？
+
+Protobuf 通常按照下面的形式编码字段。
+
+```
+┌──────────────┬──────────────────┐
+│     Tag      │      Value       │
+└──────────────┴──────────────────┘
+```
+
+其中 Tag 的计算公式为：
+
+```
+tag = (field_number << 3) | wire_type;
+```
+
+常见的 Wire Type 如下。
+
+| Wire Type | 编码方式  | 常见类型                |
+| --------- | --------- | ----------------------- |
+| 0         | Varint    | int32、uint64、bool     |
+| 1         | 64 位定长 | double、fixed64         |
+| 2         | 长度前缀  | string、bytes、嵌套消息 |
+| 5         | 32 位定长 | float、fixed32          |
+
+对于我们的 `seq`：
+
+```
+field_number = 1;
+wire_type = 0;
+
+tag = (1 << 3) | 0;
+    = 8;
+    = 0x08;
+```
+
+所以：
+
+```
+08             65
+│              │
+字段1，Varint    数值101
+```
+
+### 3.2 为什么 uint64 只需要一个字节表示数值？
+
+因为 Protobuf 使用了 **Varint 可变长度整数编码**。
+
+每个字节的最高位表示是否还有后续字节，剩余 7 位保存数值。
+
+```
+┌─────┬───────────────────────┐
+│ 1bit│         7bit          │
+├─────┼───────────────────────┤
+│继续位│        数值数据         │
+└─────┴───────────────────────┘
+```
+
+| 数值范围       | Varint 占用 |
+| -------------- | ----------- |
+| 0～127         | 1 B         |
+| 128～16383     | 2 B         |
+| 16384～2097151 | 3 B         |
+| 最大 uint64    | 10 B        |
+
+例如 `150`：
+
+```
+150 = 10010110（二进制）
+
+低7位    0010110
+剩余位   0000001
+
+编码结果
+
+10010110  00000001
+   96        01
+```
+
+对应课程中的实现非常简洁。
+
+```
+void encodeVarint(uint64_t value, std::string& out)
+{
+    while (value >= 0x80) {
+        out.push_back(
+            static_cast<char>((value & 0x7F) | 0x80)
+        );
+
+        value >>= 7;
+    }
+
+    out.push_back(static_cast<char>(value));
+}
+```
+
+源码位置：[proto_wire.cpp 第 77 行 (line 77)](/D:/my_project/ArchDesign/step2/week-04-grpc/day-022-proto-and-framing/code/proto_wire.cpp#L77)
+
+这种设计利用了业务系统中大量整数取值较小的特点。
+
+### 3.3 字符串如何编码？
+
+再增加一个字段。
+
+```
+message OrderEvent {
+    uint64 seq = 1;
+    string symbol = 2;
+}
+```
+
+假设：
+
+```
+event.set_seq(101);
+event.set_symbol("BTC");
+```
+
+序列化结果如下，均为十六进制。
+
+```
+08 65 12 03 42 54 43
+```
+
+逐字节拆解：
+
+```
+08  65  12  03  42 54 43
+│   │   │   │   └─────── "BTC"
+│   │   │   └─────────── 字符串长度 3
+│   │   └─────────────── 字段2，Wire Type 2
+│   └─────────────────── 数值101
+└─────────────────────── 字段1，Wire Type 0
+```
+
+可以看到，Protobuf 在网络上传输时，连字段名字 `seq`、`symbol` 都不需要携带。
+
+双方通过 `.proto` 文件提前约定了这些信息。
+
+[Protobuf 官方编码规范](https://protobuf.dev/programming-guides/encoding/)
+
+------
+
+## 四、Protobuf 已经能序列化了，为什么还需要 gRPC 消息头？
+
+这是今天**最关键的问题**。
+
+还记得 Muduo 中学习过的 TCP 粘包与拆包吗？
+
+现在我们发送两条消息。
+
+```
+OrderEvent a;
+a.set_seq(101);
+
+OrderEvent b;
+b.set_seq(102);
+```
+
+序列化后分别为：
+
+```
+消息 A：08 65
+消息 B：08 66
+```
+
+假设直接将两条消息连续写入 TCP。
+
+```
+conn->send(bytesA);
+conn->send(bytesB);
+```
+
+接收端可能一次读到：
+
+```
+08 65 08 66
+```
+
+接下来调用：
+
+```
+OrderEvent event;
+
+event.ParseFromString(bytes);
+```
+
+你认为会发生什么？
+
+- 解析失败？
+- 自动解析出两个对象？
+- 只解析第一条？
+
+实际结果是：
+
+```
+event.seq() == 102;
+```
+
+**解析成功了，但是第一条消息的信息被覆盖了。**
+
+因为 Protobuf 解析器看到的是：
+
+```
+08 65    字段1 = 101
+08 66    字段1 = 102
+```
+
+对于重复出现的单值标量字段，后面的值会覆盖前面的值。
+
+它无法判断这是两条独立消息。
+
+这也是 Protobuf 官方编码规范中定义的 [Last One Wins](https://protobuf.dev/programming-guides/encoding/#last-one-wins) 规则。
+
+### 根本原因
+
+Protobuf 知道一个字段在哪里结束，却没有在顶层消息中记录整个消息的总长度。
+
+所以我们还需要一个机制告诉接收端：
+
+> 接下来有多少字节属于同一条消息。
+
+回想一下 Muduo 中的长度前缀协议，你应该已经知道怎么解决了。
+
+------
+
+## 五、gRPC 的解决方案：5 字节消息头
+
+gRPC 采用 Length-Prefixed Message，简称 LPM。
+
+每条消息前面增加固定的 5 字节。
+
+```
+                gRPC Message
+
+┌────────────┬───────────────────┬───────────────────┐
+│ 压缩标记    │    消息体长度       │   Protobuf 数据    │
+│  1 Byte    │     4 Bytes       │      N Bytes      │
+└────────────┴───────────────────┴───────────────────┘
+└────────────── 5 Bytes ─────────┘
+```
+
+| 字段            | 长度 | 作用                           |
+| --------------- | ---- | ------------------------------ |
+| Compressed-Flag | 1 B  | 0 表示未压缩，1 表示压缩       |
+| Message-Length  | 4 B  | 消息体的传输长度，使用大端序   |
+| Message         | N B  | 序列化后的消息体，可能经过压缩 |
+
+还是刚才的两条消息，现在经过 gRPC 封装。
+
+```
+消息 A
+
+00  00 00 00 02  08 65
+│   └─────────┘  └───┘
+│      长度2      消息体
+└── 未压缩
+
+
+消息 B
+
+00  00 00 00 02  08 66
+```
+
+即使接收端一次性读到两条完整消息：
+
+```
+00 00 00 00 02 08 65 00 00 00 00 02 08 66
+```
+
+也可以准确拆分。
+
+```
+读取5字节消息头
+       ↓
+得到长度 2
+       ↓
+读取2字节消息体
+       ↓
+反序列化得到 seq=101
+       ↓
+继续读取5字节消息头
+       ↓
+反序列化得到 seq=102
+```
+
+这与我们之前学习的 Muduo 长度前缀分帧思想是一致的。
+
+### 看一下课程中的 C++ 实现
+
+```
+std::string encodeLpm(
+    std::string_view payload,
+    bool compress)
+{
+    std::string body = compress
+        ? rleCompress(payload)
+        : std::string(payload);
+
+    const uint32_t len = body.size();
+
+    std::string out;
+    out.reserve(5 + body.size());
+
+    // 第1字节，压缩标记
+    out.push_back(compress ? '\x01' : '\x00');
+
+    // 第2～5字节，大端序长度
+    out.push_back((len >> 24) & 0xFF);
+    out.push_back((len >> 16) & 0xFF);
+    out.push_back((len >> 8)  & 0xFF);
+    out.push_back(len & 0xFF);
+
+    // 消息体
+    out.append(body);
+
+    return out;
+}
+```
+
+源码位置：[grpc_lpm.cpp 第 59 行 (line 59)](/D:/my_project/ArchDesign/step2/week-04-grpc/day-022-proto-and-framing/code/grpc_lpm.cpp#L59)
+
+这里的 RLE 压缩是课程为了演示压缩机制而实现的简化算法。
+
+实际 gRPC 协议中，具体压缩算法由 `grpc-encoding` 指定。
+
+------
+
+## 六、为什么还要有 HTTP/2 的 9 字节帧头？
+
+学到这里，你可能会产生一个疑问。
+
+gRPC 已经通过 5 字节消息头解决了粘包和拆包问题，为什么还需要 HTTP/2？
+
+因为 gRPC 还需要解决另一个问题。
+
+**如何让多个并发 RPC 调用共享同一条 TCP 连接？**
+
+假设客户端同时调用三个接口。
+
+```
+GetUserInfo();
+GetOrderInfo();
+GetProductInfo();
+```
+
+HTTP/2 可以给它们分别分配不同的 Stream ID。
+
+```
+GetUserInfo()       Stream 1
+GetOrderInfo()      Stream 3
+GetProductInfo()    Stream 5
+```
+
+这些流的数据可以交错传输。
+
+```
+同一条 TCP 连接
+
+┌────────┬────────┬────────┬────────┬────────┐
+│Stream 1│Stream 3│Stream 1│Stream 5│Stream 3│
+└────────┴────────┴────────┴────────┴────────┘
+```
+
+接收端需要知道每一段数据属于哪个 RPC。
+
+于是 HTTP/2 定义了统一的帧格式。
+
+### 6.1 HTTP/2 帧结构
+
+```
+  0                   1                   2
+  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3
+ ┌───────────────────────────────────────────────┐
+ │                 Length (24)                   │
+ ├───────────────┬───────────────┬───────────────┘
+ │   Type (8)    │   Flags (8)   │
+ ├─┬─────────────┴───────────────┴─────────────────┐
+ │R│              Stream ID (31)                   │
+ ├─┴───────────────────────────────────────────────┤
+ │                   Payload                       │
+ └─────────────────────────────────────────────────┘
+```
+
+共计 9 字节固定帧头。
+
+| 字段          | 长度 | 含义                     |
+| ------------- | ---- | ------------------------ |
+| Length        | 3 B  | 当前 HTTP/2 帧的载荷长度 |
+| Type          | 1 B  | 帧类型                   |
+| Flags         | 1 B  | 帧标志                   |
+| R + Stream ID | 4 B  | 保留位与流编号           |
+
+常见帧类型：
+
+| 帧类型          | 作用                         |
+| --------------- | ---------------------------- |
+| `HEADERS`       | 请求头、响应头、最终状态等   |
+| `DATA`          | 传输业务数据                 |
+| `SETTINGS`      | 协商连接参数                 |
+| `WINDOW_UPDATE` | 更新流量控制窗口             |
+| `RST_STREAM`    | 中断某条流                   |
+| `PING`          | 连接探测                     |
+| `GOAWAY`        | 通知对端停止在连接上创建新流 |
+
+参考 [HTTP/2 RFC 9113](https://www.rfc-editor.org/rfc/rfc9113.html#section-4.1)。
+
+### 6.2 两个长度字段分别解决什么问题？
+
+这是非常容易混淆的地方。
+
+| 对比项             | gRPC 消息头          | HTTP/2 帧头        |
+| ------------------ | -------------------- | ------------------ |
+| 固定长度           | 5 B                  | 9 B                |
+| 长度字段           | 4 B                  | 3 B                |
+| 描述对象           | 一条完整消息         | 当前帧的载荷       |
+| 是否包含 Stream ID | 否                   | 是                 |
+| 核心职责           | 消息边界             | 帧边界与多路复用   |
+| 对应状态           | 单条流的消息解析状态 | 连接上的帧解析状态 |
+
+**一条 gRPC 消息可以跨越多个 HTTP/2 DATA 帧，一个 DATA 帧也可以包含多条 gRPC 消息。**
+
+这是 [gRPC 官方传输协议](https://github.com/grpc/grpc/blob/v1.72.0/doc/PROTOCOL-HTTP2.md) 明确规定的行为。
+
+------
+
+## 七、动手实验：两条消息如何被拆成六个帧？
+
+现在进入今天课程的核心实验。
+
+源码位置：[framing_scenarios.cpp 第 106 行 (line 106)](/D:/my_project/ArchDesign/step2/week-04-grpc/day-022-proto-and-framing/code/framing_scenarios.cpp#L106)
+
+课程中构造了两条订单消息。
+
+```
+const OrderEvent e1{
+    101, "BTC-USDT", -425,
+    std::string(41, 'A')
+};
+
+const OrderEvent e2{
+    102, "ETH-USDT", 880,
+    "ok!"
+};
+```
+
+经过 Protobuf 序列化和 gRPC 封装：
+
+```
+消息 A：5B + 58B = 63B
+消息 B：5B + 20B = 25B
+
+总计 88B
+```
+
+为了便于观察，实验人为限制每个 DATA 帧最多携带 16 字节数据。实际 HTTP/2 默认最大帧载荷为 16 KiB。
+
+下面可以逐帧观察接收端的处理过程，尤其注意第 4 个和第 5 个 DATA 帧。
+
+​    
+
+### 为什么第 4 帧最值得关注？
+
+前三个 DATA 帧总共传输了 48 字节。
+
+第一条消息总长 63 字节，因此第 4 帧只需要再提供 15 字节就可以完成第一条消息。
+
+但这个帧携带了 16 字节。
+
+多出来的那一个字节，就是第二条消息的压缩标记。
+
+```
+第4个 DATA 帧
+
+┌──────────────────────────────┬──────┐
+│      消息 A 剩余 15 字节       │ 00   │
+└──────────────────────────────┴──────┘
+                                  │
+                           消息 B 的第1个字节
+```
+
+接收端此时应该完成三件事情：
+
+1. 交付完整的消息 A。
+2. 保存消息 B 的第一个字节。
+3. 等待后续数据到达，继续解析消息 B。
+
+如果你的代码每收到一个 DATA 帧就直接调用一次 Protobuf 反序列化，这里就会出现问题。
+
+------
+
+## 八、接收端的核心设计：状态机
+
+我们再从 C++ 工程设计的角度看看，如何实现这样的解析器。
+
+源码位置：[grpc_lpm.hpp](/D:/my_project/ArchDesign/step2/week-04-grpc/day-022-proto-and-framing/code/grpc_lpm.hpp)
+
+核心只需要两个状态。
+
+```
+enum class State {
+    kReadingHeader,
+    kReadingPayload
+};
+```
+
+解析器保存以下成员变量。
+
+```
+class LpmDeframer {
+private:
+    State state_ = State::kReadingHeader;
+
+    uint8_t header_buf_[5]{};
+    size_t header_len_ = 0;
+
+    uint32_t expected_len_ = 0;
+
+    std::string payload_buf_;
+
+    std::vector<std::string> messages_;
+};
+```
+
+这些变量分别记录：
+
+- 当前正在解析消息头还是消息体。
+- 消息头已经收到了几个字节。
+- 当前消息体预期有多长。
+- 当前消息体已经收到了多少数据。
+- 已经解析完成的消息。
+
+状态流转如下。
+
+```
+          ┌──────────────────┐
+          │  ReadingHeader   │◄────────────┐
+          └────────┬─────────┘             │
+                   │                       │
+              收满5字节                     │
+                   │                       │
+                   ▼                       │
+          ┌──────────────────┐             │
+          │ 校验长度、压缩标记 │             │
+          └────────┬─────────┘             │
+                   │                       │
+                   ▼                       │
+          ┌──────────────────┐             │
+          │ ReadingPayload   │             │
+          └────────┬─────────┘             │
+                   │                       │
+              收满消息体                     │
+                   │                       │
+                   ▼                       │
+          ┌──────────────────┐             │
+          │    交付完整消息    │─────────────┘
+          └──────────────────┘
+```
+
+最核心的代码是这一行。
+
+```
+const size_t take = std::min(
+    size_t{5} - header_len_,
+    len - offset
+);
+```
+
+它计算的是：
+
+```
+本次应该读取的字节数
+    =
+min(还缺多少字节, 当前有多少字节)
+```
+
+这样无论底层一次传入 1 字节、10 字节还是 10000 字节，解析逻辑都可以保持一致。
+
+完整实现见 [LpmDeframer::feedBytes() (line 88)](/D:/my_project/ArchDesign/step2/week-04-grpc/day-022-proto-and-framing/code/grpc_lpm.cpp#L88)。
+
+### 更重要的架构设计：每条流拥有独立状态机
+
+假设 Stream 1 还有半条消息没收完，此时 Stream 3 的数据到达。
+
+如果整个连接只维护一个 `LpmDeframer`，两条流的数据就可能被拼接到一起。
+
+正确的设计如下。
+
+```
+              TCP Connection
+                     │
+                     ▼
+          Http2ConnectionDemuxer
+                     │
+          根据 Stream ID 分发
+                     │
+        ┌────────────┼────────────┐
+        ▼            ▼            ▼
+     Stream 1     Stream 3     Stream 5
+        │            │            │
+    Deframer     Deframer     Deframer
+        │            │            │
+    独立缓冲区     独立缓冲区     独立缓冲区
+```
+
+课程中对应的实现：
+
+```
+auto [it, inserted] =
+    streams_.try_emplace(stream_id, default_lpm_config_);
+
+Http2StreamState& stream = it->second;
+
+stream.deframer.feedBytes(
+    reinterpret_cast<const uint8_t*>(payload.data()),
+    payload.size()
+);
+```
+
+源码位置：[http2_framing.cpp 第 168 行 (line 168)](/D:/my_project/ArchDesign/step2/week-04-grpc/day-022-proto-and-framing/code/http2_framing.cpp#L168)
+
+这也是一个非常值得学习的架构设计原则。
+
+**状态应该归属于拥有该状态生命周期的对象。**
+
+在 Muduo 中，我们通常为每个 `TcpConnection` 保存独立的输入缓冲区。
+
+在 HTTP/2 中，还需要进一步为每个 Stream 保存独立的消息解析状态。
+
+------
+
+## 九、生产环境中必须考虑的三个边界问题
+
+### 1. 消息体长度为 0
+
+假设有一条所有字段均为隐式默认值的 proto3 消息。
+
+```
+OrderEvent event;
+```
+
+它可以被序列化成 0 字节。
+
+经过 gRPC 封装后：
+
+```
+00 00 00 00 00
+```
+
+这仍然是一条合法的完整消息。
+
+因此，读取完消息头后需要立即处理。
+
+```
+if (msg_len == 0) {
+    messages_.emplace_back();
+}
+```
+
+否则解析器可能一直等待根本不存在的消息体。
+
+### 2. 消息长度超过限制
+
+假设接收端配置最大消息长度为 4 MiB。
+
+收到消息头后，如果发现声明长度超过限制，就应该立即拒绝。
+
+```
+if (msg_len > config_.max_message_bytes) {
+    return fail(LpmStatus::kResourceExhausted);
+}
+
+payload_buf_.reserve(msg_len);
+```
+
+注意这两段代码的先后顺序。
+
+**先检查长度，再申请内存。**
+
+### 3. 消息还没收完，流就结束了
+
+假设消息头声明有 100 字节数据，但只收到 40 字节，对端就结束了发送。
+
+此时不能直接清空缓冲区并返回成功。
+
+```
+LpmStatus LpmDeframer::onEndStream()
+{
+    if (header_len_ > 0 ||
+        state_ == State::kReadingPayload) {
+        return fail(
+            LpmStatus::kInternalTruncatedMessage
+        );
+    }
+
     return LpmStatus::kOk;
 }
 ```
 
-请指出这段改动掩盖的线上隐患：
-- **静默吞掉半截截断消息（Silent Data Truncation）**：如果对端发送线程在写完 5 字节 LPM 头（声明 100 字节）和前 40 字节载荷后崩溃，或者网络中间层提前发出了异常结束标记，原状态机正处于 `kReadingPayload`（或 `header_len_ > 0`）。把它直接清空并返回 `kOk`，会让业务层误以为“该流共发送了 0 条（或 N 条）消息并正常结束”，丢失最后一条消息却没有任何报警或错误码；正确做法是只要 `header_len_ > 0 || state_ == State::kReadingPayload` 就返回 `INTERNAL(truncated_lpm_at_end_stream)`。
+否则业务层可能完全察觉不到最后一条消息已经丢失。
 
-## 4. C++20 实验与实时验证
+------
 
-实验源码位于 [code/](code/)，无任何第三方库依赖（仅用标准 Linux `socketpair`、`std::thread` 与 C++20 STL）：
+## 十、真实 gRPC 源码中是怎么实现的？
 
-- [CMakeLists.txt](code/CMakeLists.txt)：Linux 平台校验与 3 组 `ctest` 验证用例；
-- [proto_wire.hpp](code/proto_wire.hpp) / [proto_wire.cpp](code/proto_wire.cpp)：手写 Protobuf Varint / ZigZag / Tag 编解码，验证 proto3 默认值 0 字节编码与拼接覆盖现象；
-- [grpc_lpm.hpp](code/grpc_lpm.hpp) / [grpc_lpm.cpp](code/grpc_lpm.cpp)：5 字节 LPM 编码、确定性 `x-rle` 压缩与流式 `LpmDeframer` 状态机（含 `0B` 消息、超限提前拒接与截断检测）；
-- [http2_framing.hpp](code/http2_framing.hpp) / [http2_framing.cpp](code/http2_framing.cpp)：RFC 9113 9 字节帧编码、按 `max_frame_size` 切分 `DATA` 帧及 `Http2ConnectionDemuxer`（含 `PADDED` 与 `END_STREAM` 处理）；
-- [framing_scenarios.hpp](code/framing_scenarios.hpp) / [framing_scenarios.cpp](code/framing_scenarios.cpp) / [main.cpp](code/main.cpp)：基于真实 `socketpair` 错位分片的 3 组场景及 CLI 入口。
+课程采用 gRPC `v1.72.0` 作为固定阅读版本。
 
-### 在 Linux 或 WSL2 构建并运行测试
+我核对了上游源码，建议你按照下面的顺序阅读。
 
-所有构建和产物均放在系统 `/tmp` 临时目录中，退出后自动清理，不污染仓库目录：
+| 源码                                                         | 重点关注                              |
+| ------------------------------------------------------------ | ------------------------------------- |
+| [proto_utils.h](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/impl/proto_utils.h) | Protobuf 类型如何接入 gRPC 序列化接口 |
+| [proto_buffer_writer.h](https://github.com/grpc/grpc/blob/v1.72.0/include/grpcpp/support/proto_buffer_writer.h) | 如何向切片缓冲区序列化                |
+| [writing.cc](https://github.com/grpc/grpc/blob/v1.72.0/src/core/ext/transport/chttp2/transport/writing.cc) | 如何组织发送数据                      |
+| [parsing.cc](https://github.com/grpc/grpc/blob/v1.72.0/src/core/ext/transport/chttp2/transport/parsing.cc) | HTTP/2 帧解析与分发                   |
+| [frame_data.cc](https://github.com/grpc/grpc/blob/v1.72.0/src/core/ext/transport/chttp2/transport/frame_data.cc#L75) | **5 字节消息头解析与消息提取**        |
 
-```bash
-(
-  set -euo pipefail
-  build=$(mktemp -d /tmp/day022-build-XXXXXX)
-  trap 'rm -rf -- "$build"' EXIT
-  cmake -S step2/week-04-grpc/day-022-proto-and-framing/code -B "$build"
-  cmake --build "$build" --parallel 4
-  (cd "$build" && ctest --output-on-failure -V)
-)
+其中今天最值得阅读的是最后一个文件中的：
+
+```
+grpc_deframe_unprocessed_incoming_frames()
 ```
 
-### 实测输出（WSL2 Linux 6.6.87 / GCC 13.3.0 / CMake 3.28.3）
+这个函数与我们课程中的 `LpmDeframer` 解决的是同一个问题。
 
-在 WSL2 Ubuntu 24.04（`g++ 13.3.0`、`cmake 3.28.3`、`-Wall -Wextra`）下零警告编过并运行全部 3 项 CTest（同时通过 `-fsanitize=address,undefined` 检查），实测输出如下：
+真实 gRPC 使用 `grpc_slice_buffer` 保存收到的数据切片，检查长度是否足够，满足条件后再提取完整消息，从而减少不必要的内存复制。
 
-```text
-1: === Scenario 1: split_across_data_frames ===
-1: [raw proto concat] len1=58B + len2=20B -> merged seq=102 symbol=ETH-USDT (msg1 lost without LPM)
-1: [encode] lpm1=63B lpm2=25B total=88B -> data_frames=6 (max_frame_size=16)
-1:   [frame#2 stream=1 wire=16B unpadded=16B end_stream=0] -> emitted=0 pending_lpm=11B status=OK
-1:   [frame#3 stream=1 wire=16B unpadded=16B end_stream=0] -> emitted=0 pending_lpm=27B status=OK
-1:   [frame#4 stream=1 wire=16B unpadded=16B end_stream=0] -> emitted=0 pending_lpm=43B status=OK
-1:   [frame#5 stream=1 wire=16B unpadded=16B end_stream=0] -> emitted=1 pending_lpm=1B status=OK
-1:   [frame#6 stream=1 wire=16B unpadded=16B end_stream=0] -> emitted=1 pending_lpm=12B status=OK
-1:   [frame#7 stream=1 wire=8B unpadded=8B end_stream=1] -> emitted=2 pending_lpm=0B status=OK
-1: PASS: Scenario 1 verified 1 large msg across 4 DATA frames + split 5B LPM header across frame#4/#5.
-1/3 Test #1: day022_split_across_data_frames ............   Passed    0.00 sec
+------
 
-2: === Scenario 2: coalesced_and_interleaved_streams ===
-2:   [frame#3 stream=1 wire=44B unpadded=44B end_stream=0] -> emitted=3 pending_lpm=3B status=OK
-2:   [frame#4 stream=3 wire=42B unpadded=36B end_stream=1] -> emitted=1 pending_lpm=0B status=OK
-2:   [frame#5 stream=1 wire=28B unpadded=28B end_stream=1] -> emitted=4 pending_lpm=0B status=OK
-2: PASS: Scenario 2 verified 3 coalesced LPMs (with 0B proto3), 3B partial header, PADDED stream 3, and isolation.
-2/3 Test #2: day022_coalesced_and_interleaved_streams ...   Passed    0.00 sec
+## 十一、实验验证结果
 
-3: === Scenario 3: limits_compression_and_truncation ===
-3: [compression=on] raw_lpm=114B compressed_lpm=33B -> decoded OK
-3: [compression=off] status=INTERNAL(compression_not_negotiated)
-3: [flag=2] status=INTERNAL(invalid_compressed_flag)
-3: [oversize max=64 declared=512] status=RESOURCE_EXHAUSTED peak_buffered=5B
-3: [truncated declared=20 got=9 + END_STREAM] status=INTERNAL(truncated_lpm_at_end_stream) emitted=0
-3: PASS: Scenario 3 verified compression flag, early size limit, and END_STREAM truncation.
-3/3 Test #3: day022_limits_compression_and_truncation ...   Passed    0.00 sec
+我已经在你的 WSL Ubuntu 环境中重新编译并运行了今天的课程代码。
 
-100% tests passed, 0 tests failed out of 3
+| 测试场景                       | 结果   |
+| ------------------------------ | ------ |
+| 一条消息跨多个 DATA 帧         | ✅ 通过 |
+| 多条消息合并、空消息与多流交错 | ✅ 通过 |
+| 压缩标记、长度超限与截断检测   | ✅ 通过 |
+
+另外，我还额外测试了不同的分帧大小和输入分块大小，共计 **1408 种组合，全部通过**。
+
+即使每次只给解析器输入 1 字节，它也能正确还原两条订单消息。
+
+这些实验使用课程中的简化协议实现和 Linux `socketpair`，没有编译运行完整的上游 gRPC 库。临时构建产物已清理，仓库代码没有修改。
+
+------
+
+## 十二、本节课总结
+
+今天最需要记住的是下面这张分层图。
+
+```
+┌──────────────────────────────────┐
+│          C++ 业务对象              │
+│          OrderEvent              │
+├──────────────────────────────────┤
+│          Protobuf                │
+│          解决字段如何编码           │
+├──────────────────────────────────┤
+│          gRPC  5B 消息头           │
+│          解决消息如何划分           │
+├──────────────────────────────────┤
+│          HTTP/2  9B 帧头          │
+│          解决帧划分与多路复用        │
+├──────────────────────────────────┤
+│          TCP                     │
+│          提供可靠有序的字节流        │
+└──────────────────────────────────┘
 ```
 
-对照运行结果与运行前预测：
-- **Scenario 1**：裸拼接 `58B + 20B` 直接覆盖成了 `seq=102 ETH-USDT`；开启 LPM 后 `frame#2`..`#4` 仅累加载荷（`11B -> 27B -> 43B`），`frame#5`（第 4 个 `DATA` 帧）交付第一条后恰好停在 `pending_lpm=1B`，`frame#7` 携 `end_stream=1` 收齐第 2 条消息且 `pending_lpm=0B`（注：其中 `frame#1` 为该流的 `HEADERS` 帧）。
-- **Scenario 2**：`frame#3`（Stream 1 首个 `DATA` 帧）单帧交付 3 条（含 0B 默认 `OrderEvent{}`）并滞留 3B 半截帧头；`frame#4`（Stream 3 `PADDED`）剥离 1B 长度字节与 5B 填充后还原 36B 载荷；`frame#5` 补齐 Stream 1 的第 4 条消息。
-- **Scenario 3**：验证了 `x-rle` 压缩协商开关、`flag=2` 非法标志拦截、`512B > 64B` 在仅缓冲 `5B` 头时即被 `RESOURCE_EXHAUSTED` 驳回，以及 `END_STREAM` 截断报错。
+如果你理解了这四层各自的职责，今天的核心内容就掌握了。
 
-*(注：本实验已完整验证于 WSL2 Linux x86_64 环境，未在原生 Windows Winsock 或编译完整上游 `grpc/grpc` 库下运行。)*
+### 最后留给你一道架构思考题
 
-## 5. 迁移检查表
+假设现在让你基于 Muduo 自己实现一个简化版 RPC 框架：
 
-- **接口与生命周期**：上层解帧器是否把“0 字节消息”“超限消息头拒接”和“流结束半包检查”作为显式状态分支？
-- **测试覆盖**：测试集是否把读缓冲区切块设成与上层帧头（如 9B、5B）互质的奇数大小，强迫触发跨读取边界拆分？
-- **可观测性**：能否按 `stream_id` 单独查看当前阻塞的 `pending_header_bytes`、`pending_payload_bytes` 与拒绝原因（超限/解压失败/截断）？
+- 使用 Protobuf 序列化。
+- 使用 4 字节长度前缀解决粘包与拆包。
+- 客户端和服务端之间只建立一条 TCP 长连接。
 
-## 6. 练习与自测
+客户端连续发出三个异步请求：
 
-- **基础题**：把 Scenario 1 中的 `reader_chunk_bytes` 从 `5` 改成 `1`（逐字节从 `socketpair` 读取），并把 `max_frame_size` 改成 `7`，重新运行验证最终还原的消息是否依然逐字段相等。
-- **进阶题**：在 `Http2ConnectionDemuxer` 中增加一个按流限制的 `max_total_stream_bytes` 配额，并在 Scenario 3 里验证“单条合法短消息累加超过流总配额”和“单条消息超过 `max_message_bytes`”两类不同拦截时机。
-- **挑战题**：参考 gRPC 的 `ProtoBufferWriter` 思路，把 `encodeOrderEvent` + `encodeLpm` + `sliceIntoDataFrames` 改造成尽量少做中间 `std::string` 拼接的分片输出（`std::vector<std::string_view>` 或切片缓冲链表），统计减少的拷贝字节数。
+```
+GetUserInfo(1001);
+GetUserInfo(1002);
+GetUserInfo(1003);
+```
 
-<details>
-<summary>自测题与答案（点击展开）</summary>
+服务端使用线程池并发处理，由于每个请求耗时不同，响应返回顺序变成：
 
-1. **为什么 Protobuf 自身能用 `Length-delimited (wire type 2)` 表示嵌套子消息和字符串，却依然无法在 TCP/HTTP/2 流里自己充当顶层消息边界？**
-   > Protobuf 的顶层 `Message` 外层并没有包裹任何长度头，仅仅是 `field_1 | field_2 | ...` 的平铺列表。当两条同类型消息紧挨着拼在一起时，反序列化器会把它当成同一条消息的后续字段继续解析，标量字段直接被后一条消息覆盖、repeated 字段被合并，甚至空消息直接占 0 字节导致无法区分发了 0 条还是 N 条空消息。
-2. **为什么 LPM 解帧器必须在读满 5 字节头时就检查 `max_message_bytes`，而不是等载荷收齐再查？**
-   > 若等到收齐再查，恶意或出错的发送端只需在 5 字节头里填一个接近 2 GiB 的长度再慢吞吞发字节，就能把接收端的内存撑爆；在读完 5 字节头当场拒绝（`RESOURCE_EXHAUSTED`）可以把单流峰值缓冲死死锁在 5 字节以内。
-3. **如果一个 HTTP/2 `DATA` 帧携带了 `PADDED` 标志和 5 字节填充，这 5 字节填充会进入上层的 `LpmDeframer` 吗？**
-   > 不会。`PADDED` 是 HTTP/2 `DATA` 帧传输层的对齐/混淆手段，由 `Http2ConnectionDemuxer` 在分发给 `LpmDeframer` 之前（按第 1 字节 `pad_length` 去掉首 1 字节和末尾 `pad_length` 字节）剥除干净，上层 `LpmDeframer` 永远只看到去填充后的纯 LPM 字节。
+```
+1003 → 1001 → 1002
+```
 
-</details>
+**客户端应该如何知道每一条响应对应的是哪一次函数调用？又应该如何找到对应的回调函数？**
 
-## 7. 模式卡片与下节预告
-
-- **模式名称**：Layered Stream Framing（双层流式定界：HTTP/2 9B 多路帧 + gRPC 5B 消息长度前缀）
-- **核心不变量**：`TCP read != HTTP/2 DATA != LPM message != Protobuf payload`；每条 Stream 独立保存半包状态并在读完 5B 长度头时立刻执行大小准入。
-- **下节预告 · Day 23**：[双向流与 callback reactor](../day-023-bidi-reactor/README.md)——拿到解码好的消息之后，进入 C++ Callback API 的 `ClientBidiReactor` 与 `ServerBidiReactor`，把全双工 `StartRead`/`StartWrite` 的缓冲区所有权流转、`AddHold`/`RemoveHold` 以及 `OnDone` 终态屏障在多线程下彻底钉死。
+这个问题想明白了，你就能进一步理解 RPC 框架为什么需要请求关联机制，以及 HTTP/2 的 Stream ID 在 gRPC 中发挥了什么作用。
