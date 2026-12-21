@@ -10,7 +10,7 @@
 | 04 | [gRPC](https://github.com/grpc/grpc) · C++ | [week-04-grpc](week-04-grpc/00-primer.md) | 如何把跨进程消息交换封装成有生命周期的调用？ |
 | 05 | [RabbitMQ](https://github.com/rabbitmq/rabbitmq-server) · Erlang | [week-05-rabbitmq](week-05-rabbitmq/00-primer.md) | 发布、存储和消费分别承诺了什么？ |
 | 06 | [Envoy](https://github.com/envoyproxy/envoy) · C++ | [week-06-envoy](week-06-envoy/00-primer.md) | 控制面的配置如何安全地改变数据面的转发行为？ |
-| 07 | [Apache Flink](https://github.com/apache/flink) · Java | `week-07-flink` | 无界数据上的计算如何管理时间、状态和恢复？ |
+| 07 | [Apache Flink](https://github.com/apache/flink) · Java | [week-07-flink](week-07-flink/00-primer.md) | 无界数据上的计算如何管理时间、状态和恢复？ |
 | 08 | [Fast DDS](https://github.com/eProsima/Fast-DDS) · C++ | `week-08-fast-dds` | 去中心化的实时通信如何发现对端并约束投递成本？ |
 
 目录名按 `day-NNN-<主题路径>` 创建，按表格顺序取第一个 `—`。当周首课连同周导读交付。
@@ -91,13 +91,13 @@
 
 | Day | 专题 | 主题路径 | 实验或验收问题 | 状态 |
 |---|---|---|---|---|
-| 43 | 流图、分区与算子链 | `stream-graph` | 跟踪相同 key 的事件落到哪个子任务 | — |
-| 44 | 事件时间与 watermark | `event-time-watermark` | 依次输入乱序、迟到事件，判断窗口何时输出 | — |
-| 45 | Keyed State 与定时器 | `keyed-state-timers` | 比较两个 key 之间的状态隔离及定时器触发 | — |
-| 46 | 多输入 Barrier 与 checkpoint | `checkpoint-barriers` | 让一路输入迟到，观察对齐条件和状态切面 | — |
-| 47 | Unaligned checkpoint 与背压 | `unaligned-checkpoint` | 对照对齐耗时与保存的在途数据量 | — |
-| 48 | 恢复与端到端处理语义 | `recovery-and-sink` | 从快照恢复，区分算子状态与外部副作用 | — |
-| 49 | **周复盘**：可恢复的窗口聚合 | `stateful-window-lab` | 组合乱序、状态与快照，注入慢输入和进程退出 | — |
+| 43 | [流图、分区与算子链](week-07-flink/day-043-stream-graph/code) | `stream-graph` | 跟踪相同 key 的事件落到哪个子任务 | ✅ |
+| 44 | [事件时间与 watermark](week-07-flink/day-044-event-time-watermark/code) | `event-time-watermark` | 依次输入乱序、迟到事件，判断窗口何时输出 | ✅ |
+| 45 | [Keyed State 与定时器](week-07-flink/day-045-keyed-state-timers/code) | `keyed-state-timers` | 比较两个 key 之间的状态隔离及定时器触发 | ✅ |
+| 46 | [多输入 Barrier 与 checkpoint](week-07-flink/day-046-checkpoint-barriers/code) | `checkpoint-barriers` | 让一路输入迟到，观察对齐条件和状态切面 | ✅ |
+| 47 | [Unaligned checkpoint 与背压](week-07-flink/day-047-unaligned-checkpoint/code) | `unaligned-checkpoint` | 对照对齐耗时与保存的在途数据量 | ✅ |
+| 48 | [恢复与端到端处理语义](week-07-flink/day-048-recovery-and-sink/code) | `recovery-and-sink` | 从快照恢复，区分算子状态与外部副作用 | ✅ |
+| 49 | [**周复盘**：可恢复的窗口聚合](week-07-flink/day-049-stateful-window-lab/code) | `stateful-window-lab` | 组合乱序、状态与快照，注入慢输入和进程退出 | ✅ |
 
 ## W8 · Fast DDS
 
