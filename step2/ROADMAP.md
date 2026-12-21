@@ -11,7 +11,7 @@
 | 05 | [RabbitMQ](https://github.com/rabbitmq/rabbitmq-server) · Erlang | [week-05-rabbitmq](week-05-rabbitmq/00-primer.md) | 发布、存储和消费分别承诺了什么？ |
 | 06 | [Envoy](https://github.com/envoyproxy/envoy) · C++ | [week-06-envoy](week-06-envoy/00-primer.md) | 控制面的配置如何安全地改变数据面的转发行为？ |
 | 07 | [Apache Flink](https://github.com/apache/flink) · Java | [week-07-flink](week-07-flink/00-primer.md) | 无界数据上的计算如何管理时间、状态和恢复？ |
-| 08 | [Fast DDS](https://github.com/eProsima/Fast-DDS) · C++ | `week-08-fast-dds` | 去中心化的实时通信如何发现对端并约束投递成本？ |
+| 08 | [Fast DDS](https://github.com/eProsima/Fast-DDS) · C++ | [week-08-fast-dds](week-08-fast-dds/00-primer.md) | 去中心化的实时通信如何发现对端并约束投递成本？ |
 
 目录名按 `day-NNN-<主题路径>` 创建，按表格顺序取第一个 `—`。当周首课连同周导读交付。
 
@@ -103,10 +103,10 @@
 
 | Day | 专题 | 主题路径 | 实验或验收问题 | 状态 |
 |---|---|---|---|---|
-| 50 | DDS 实体、Topic 与发现 | `dds-discovery` | 分别从发布端、订阅端启动，记录匹配条件 | — |
-| 51 | QoS 兼容与可靠性 | `qos-reliability` | 对照可靠与尽力交付，观察不兼容配置 | — |
-| 52 | Writer history 与 Reader 缓存 | `dds-history` | 改变历史深度并减慢订阅端，检查保留的数据 | — |
-| 53 | Shared Memory 与 Data-sharing | `shared-memory-delivery` | 画出同机传输的样本路径，记录每次拷贝发生处 | — |
-| 54 | Loaned samples 与归还 | `loaned-samples` | 跟踪缓冲区生命周期，实验延迟归还的影响 | — |
-| 55 | Deadline 与 Liveliness | `deadline-liveliness` | 停止发布与终止进程，观察两种状态通知 | — |
-| 56 | **周复盘**：本机实时数据通道 | `realtime-data-lab` | 组合发现、QoS 与共享数据，注入慢读和发布端退出 | — |
+| 50 | [DDS 实体、Topic 与发现](week-08-fast-dds/day-050-dds-discovery/code) | `dds-discovery` | 分别从发布端、订阅端启动，记录匹配条件 | ✅ |
+| 51 | [QoS 兼容与可靠性](week-08-fast-dds/day-051-qos-reliability/code) | `qos-reliability` | 对照可靠与尽力交付，观察不兼容配置 | ✅ |
+| 52 | [Writer history 与 Reader 缓存](week-08-fast-dds/day-052-dds-history/code) | `dds-history` | 改变历史深度并减慢订阅端，检查保留的数据 | ✅ |
+| 53 | [Shared Memory 与 Data-sharing](week-08-fast-dds/day-053-shared-memory-delivery/code) | `shared-memory-delivery` | 画出同机传输的样本路径，记录每次拷贝发生处 | ✅ |
+| 54 | [Loaned samples 与归还](week-08-fast-dds/day-054-loaned-samples/code) | `loaned-samples` | 跟踪缓冲区生命周期，实验延迟归还的影响 | ✅ |
+| 55 | [Deadline 与 Liveliness](week-08-fast-dds/day-055-deadline-liveliness/code) | `deadline-liveliness` | 停止发布与终止进程，观察两种状态通知 | ✅ |
+| 56 | [**周复盘**：本机实时数据通道](week-08-fast-dds/day-056-realtime-data-lab/code) | `realtime-data-lab` | 组合发现、QoS 与共享数据，注入慢读和发布端退出 | ✅ |
