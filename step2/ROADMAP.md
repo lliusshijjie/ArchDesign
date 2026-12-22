@@ -57,8 +57,8 @@
 |---|---|---|---|---|
 | 22 | [Proto 接口与消息成帧](week-04-grpc/day-022-proto-and-framing/README.md) | `proto-and-framing` | 对照消息、长度前缀和 HTTP/2 DATA 帧的边界 | ✅ |
 | 23 | [双向流与 callback reactor](week-04-grpc/day-023-bidi-reactor/README.md) | `bidi-reactor` | 从 `StartRead` 追到 `OnDone` 并标记消息所有权 | ✅ |
-| 24 | [半关闭与最终状态](week-04-grpc/day-024-half-close-and-status/code) | `half-close-and-status` | 客户端停止写入后仍读取响应，并检查最终状态 | ✅ |
-| 25 | [Deadline 与取消传播](week-04-grpc/day-025-deadline-cancellation/code) | `deadline-cancellation` | 注入慢下游，观察时间预算和清理发生的时点 | ✅ |
+| 24 | [半关闭与最终状态](week-04-grpc/day-024-half-close-and-status/README.md) | `half-close-and-status` | 客户端停止写入后仍读取响应，并检查最终状态 | ✅ |
+| 25 | [Deadline 与取消传播](week-04-grpc/day-025-deadline-cancellation/README.md) | `deadline-cancellation` | 注入慢下游，观察时间预算和清理发生的时点 | ✅ |
 | 26 | [HTTP/2 流量控制](week-04-grpc/day-026-stream-flow-control/code) | `stream-flow-control` | 放慢读端，观察写入进度及缓冲限制 | ✅ |
 | 27 | [重试与请求提交边界](week-04-grpc/day-027-retry-commit-boundary/code) | `retry-commit-boundary` | 对照收到响应头前后失败时的重试行为 | ✅ |
 | 28 | [**周复盘**：有预算的双向 RPC](week-04-grpc/day-028-streaming-rpc-lab/code) | `streaming-rpc-lab` | 组合半关闭、流控和 deadline，注入取消与慢读 | ✅ |
