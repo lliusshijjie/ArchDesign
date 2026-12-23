@@ -267,6 +267,8 @@ Stream 1 先发送 128 B，随后客户端一直不读。
 
 ## 五、结合源码看发送过程
 
+### 5.1 一帧最多能发多少字节？
+
 打开 [flow_control.cpp · pumpTransmit()](code/flow_control.cpp#L46-L90)。
 
 整个发送过程最关键的代码只有几行。
@@ -296,6 +298,113 @@ conn_send_window_ -= quota;  // 32 -> 0
 ```
 
 下一轮即使流窗口还有 16 B，也要等待连接窗口更新。
+
+### 5.2 写入 192 B，为什么只发出了 128 B？
+
+打开 [FlowControlConfig](code/flow_control.hpp#L12-L20)。我们用模拟器的六个默认参数，把一次发送和恢复的过程画出来。
+
+先看发送端。Stream 1 和 Stream 3 共用一个连接窗口，各自有独立的流窗口和发送缓冲区。
+
+```text
+                         Connection Window
+                    initial_conn_window = 512 B
+                                 |
+                +----------------+----------------+
+                |                                 |
+            Stream 1                          Stream 3
+  initial_stream_window = 128 B     initial_stream_window = 128 B
+                |                                 |
+           Send Buffer                       Send Buffer
+  max_send_buffer_bytes = 192 B     max_send_buffer_bytes = 192 B
+```
+
+现在只向 Stream 1 写入 192 B。我们把这段数据标记为 A、B、C 三段，每段 64 B。[enqueueWrite()](code/flow_control.cpp#L31-L44) 把数据放进缓冲区，此时两个窗口都还没有扣减。
+
+```text
+    Stream 1 发送缓冲区                 Client
++--------+--------+--------+               |
+| A 64 B | B 64 B | C 64 B |               |
++--------+--------+--------+               |
+             |                             |
+             |  max_frame_size = 64 B      |
+             |                             |
+             |------ DATA A (64 B) ------->|
+             |------ DATA B (64 B) ------->|
+             |                             |
+             |  C 留在发送缓冲区           |
+```
+
+调用一次 `pumpTransmit()` 可以连续发出多帧。发完 A、B 后，再算一次 C 的发送额度。
+
+```text
+                    Connection Window
+                    512 - 128 = 384 B
+                            |
+              +-------------+-------------+
+              |                           |
+          Stream 1                    Stream 3
+       128 - 128 = 0 B                  128 B
+              |                           |
+        [ C 还剩 64 B ]              [ 缓冲区为空 ]
+           暂停发送                  有数据就能发
+
+     待发字节    单帧上限    流窗口    连接窗口
+min(   64,          64,        0,        384   ) = 0 B
+```
+
+**192 B 是每条流的缓冲区上限，128 B 是初始流窗口，64 B 是单帧载荷上限。** 发送 A、B 时，连接窗口减少了 128 B，Stream 3 自己的窗口一直没变。
+
+### 5.3 客户端读了两次，为什么第二次才恢复发送？
+
+看 [consumeRecv()](code/flow_control.cpp#L92-L121)。客户端从 Stream 1 连续读取两次，每次 32 B。模拟器会把读到的字节数分别记在流和连接上。
+
+```text
+                   consumeRecv(1, 32) × 2
+                              |
+               +--------------+--------------+
+               |                             |
+       Stream 1 累计消费              整条连接累计消费
+   stream_announce_threshold      conn_announce_threshold
+             64 B                          64 B
+               |                             |
+第一次    32 B < 64 B                   32 B < 64 B
+           暂不更新                      暂不更新
+               |                             |
+第二次  32 + 32 = 64 B                32 + 32 = 64 B
+               |                             |
+   WINDOW_UPDATE(ID=1, +64)      WINDOW_UPDATE(ID=0, +64)
+               |                             |
+       流窗口 0 -> 64 B             连接窗口 384 -> 448 B
+```
+
+两个计数器分别清零。此时再调用 `pumpTransmit()`，发送额度变为 `min(64, 64, 64, 448) = 64 B`，正好可以发完 C。
+
+```text
+                         发送 C 之前       发送 C 之后
+Stream 1 发送缓冲区          64 B  ------->    0 B
+Stream 1 窗口                64 B  ------->    0 B
+Connection 窗口             448 B  ------->  384 B
+Stream 3 窗口               128 B  ------->  128 B
+```
+
+两个阈值都是 64 B，为什么需要两个计数器？
+
+换个场景。假设两条流都有数据可读，计数器都从 0 开始，这次客户端从两条流**各读 32 B**。
+
+```text
+       Stream 1 读了 32 B          Stream 3 读了 32 B
+          流窗口不更新                流窗口不更新
+                |                          |
+                +------------+-------------+
+                             |
+                    连接累计 32 + 32 = 64 B
+                             |
+                  WINDOW_UPDATE(ID=0, +64)
+```
+
+**流计数器只统计本流，连接计数器统计同一方向上所有流的消费量。** 这一次只有连接窗口得到更新，两条流各自的 32 B 仍然保留在自己的计数器里。
+
+### 5.4 对照真实 gRPC 源码
 
 真实 gRPC C++ 源码沿用课程的 `v1.72.0` 版本，建议按下面的顺序阅读。
 
