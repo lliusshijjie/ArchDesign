@@ -130,6 +130,7 @@ private:
         bool cleanup_ran = false;
     };
 
+    void flushConnectionWindowUpdate();
     void runCleanupOnce(Stream& s);
     void fireOnDoneOnce(Stream& s);
     void tryCompleteClientAfterDrain(Stream& s);

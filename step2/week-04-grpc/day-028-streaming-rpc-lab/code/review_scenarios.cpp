@@ -202,6 +202,7 @@ int runDeadlineAndCancelScenario()
                 s5_done == LabStatusCode::kDeadlineExceeded &&
                 s5.s2c_send_buf_bytes == 0 && s5.on_done_count == 1 && s5_cleanups == 1,
             "deadline expiry frees stalled send buffer and fires single OnDone(DEADLINE_EXCEEDED)");
+    require(ep.connSendWindow() == cfg.initial_conn_window, "deadline restores the shared connection window");
 
     // Part B: Stream 7 拥有 2000ms 宽松预算，在收发中途主动 cancelStream() -> RST_STREAM(CANCELLED)。
     LabStatusCode s7_done = LabStatusCode::kOk;
@@ -289,6 +290,70 @@ int runRetryCommitIntegrationScenario()
     return 0;
 }
 
+int runCancelWindowRecoveryScenario()
+{
+    std::cout << "=== Scenario 5: cancel_window_recovery ===\n";
+
+    EndpointConfig cfg;
+    cfg.initial_conn_window = 512;
+    cfg.initial_stream_window = 64;
+    cfg.max_frame_size = 32;
+    cfg.window_announce_threshold = 48;
+    const auto budget = std::chrono::milliseconds(1000);
+    const std::string body(35, 'D');  // 加上 LPM 头，每条 40 B。
+
+    // 每条慢流有 64 B 已发未读、96 B 尚未发送。取消后，下一条流必须仍能发送。
+    BudgetedHttp2Endpoint ep(cfg);
+    for (uint32_t id = 1; id <= 15; id += 2) {
+        ep.openStream(id, budget);
+        for (int i = 0; i < 4; ++i) {
+            require(ep.serverSendMessage(id, body) == SendResult::kOk, "queue slow response");
+            ep.pumpServerToClient();
+        }
+        require(ep.connSendWindow() == 448 && ep.snapshot(id).s2c_send_buf_bytes == 96,
+                "only the 64 transmitted bytes consume connection credit");
+        require(ep.cancelStream(id), "cancel slow stream");
+        require(!ep.cancelStream(id), "repeated cancellation is a no-op");
+        require(ep.connSendWindow() == cfg.initial_conn_window, "recover unread bytes exactly once");
+    }
+    ep.openStream(17, budget);
+    require(ep.serverSendMessage(17, "ok") == SendResult::kOk, "queue healthy response");
+    const size_t sent = ep.pumpServerToClient();
+    std::string reply;
+    require(sent == 7 && ep.clientConsumeWire(17, sent) == sent, "new stream transfers all 7 bytes");
+    require(ep.clientPopMessage(17, reply) && reply == "ok", "new stream delivers a complete reply");
+
+    // 两条流合计读满 48 B，连接已更新，但各自都没达到流窗口更新阈值。
+    BudgetedHttp2Endpoint shared(cfg);
+    for (uint32_t id : {1u, 3u}) {
+        shared.openStream(id, budget);
+        require(shared.serverSendMessage(id, body) == SendResult::kOk, "queue shared response");
+    }
+    require(shared.pumpServerToClient() == 80, "send 40 bytes per stream");
+    require(shared.clientConsumeWire(1, 32) == 32, "read 32 bytes from stream 1");
+    require(shared.clientConsumeWire(3, 16) == 16, "read 16 bytes from stream 3");
+    require(shared.connSendWindow() == 480, "connection announces 48 bytes across two streams");
+    require(shared.cancelStream(1) && shared.connSendWindow() == 488,
+            "stream 3 still owns 24 unread bytes");
+    require(shared.cancelStream(3) && shared.connSendWindow() == cfg.initial_conn_window,
+            "do not return already announced bytes twice");
+
+    // 低于阈值时取消，已读的 16 B 和未读的 24 B 都要归还，后续更新不能再计入这 16 B。
+    shared.openStream(5, budget);
+    require(shared.serverSendMessage(5, body) == SendResult::kOk, "queue 40 bytes on stream 5");
+    require(shared.pumpServerToClient() == 40 && shared.clientConsumeWire(5, 16) == 16, "read below threshold");
+    require(shared.cancelStream(5) && shared.connSendWindow() == cfg.initial_conn_window,
+            "cancel flushes pending connection credit together with unread bytes");
+    shared.openStream(7, budget);
+    require(shared.serverSendMessage(7, std::string(43, 'E')) == SendResult::kOk, "queue 48 bytes on stream 7");
+    require(shared.pumpServerToClient() == 48 && shared.clientConsumeWire(7, 48) == 48, "read at threshold");
+    require(shared.connSendWindow() == cfg.initial_conn_window, "the next update counts only new bytes");
+
+    std::cout << "[cancel window] cancelled=8 s17_sent=" << sent << "B reply=" << reply << "\n";
+    std::cout << "PASS: Scenario 5 verified connection window recovery after cancellation.\n";
+    return 0;
+}
+
 int runAllScenarios()
 {
     if (runFramedHalfCloseHealthyScenario() != 0) {
@@ -301,6 +366,9 @@ int runAllScenarios()
         return 1;
     }
     if (runRetryCommitIntegrationScenario() != 0) {
+        return 1;
+    }
+    if (runCancelWindowRecoveryScenario() != 0) {
         return 1;
     }
     std::cout << "ALL DAY 028 SCENARIOS PASSED\n";

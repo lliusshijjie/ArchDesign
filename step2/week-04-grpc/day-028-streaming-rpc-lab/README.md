@@ -130,9 +130,9 @@ while (ep.clientPopMessage(1, msg)) {
 
 [第一步](code/budgeted_rpc_engine.cpp#L137-L181)把服务端的待发字节切成 DATA 帧，取出帧载荷，放进客户端接收缓冲区。窗口足够，第一轮就发完了全部 108 B。
 
-[第二步](code/budgeted_rpc_engine.cpp#L183-L210)从接收缓冲区取最多 32 B，交给[解帧器](code/lab_framing.cpp#L63-L119)。它保留上次没拼完的消息。
+[第二步](code/budgeted_rpc_engine.cpp#L183-L209)从接收缓冲区取最多 32 B，交给[解帧器](code/lab_framing.cpp#L63-L119)。它保留上次没拼完的消息。
 
-[第三步](code/budgeted_rpc_engine.cpp#L212-L222)才把拼好的完整消息交给业务代码。
+[第三步](code/budgeted_rpc_engine.cpp#L211-L221)才把拼好的完整消息交给业务代码。
 
 | 轮次 | 本轮读取 | 累计读取 | 累计拼出 | 下一条消息已收到 |
 |---|---:|---:|---:|---:|
@@ -155,7 +155,7 @@ while (ep.clientPopMessage(1, msg)) {
 
 ### 3.1 模拟器还在等最后一条消息被取走
 
-打开 [tryCompleteClientAfterDrain()](code/budgeted_rpc_engine.cpp#L281-L295)。对于正常结束的流，服务端已经调用 `serverFinish()` 之后，还要检查三个地方。
+打开 [tryCompleteClientAfterDrain()](code/budgeted_rpc_engine.cpp#L286-L300)。对于正常结束的流，服务端已经调用 `serverFinish()` 之后，还要检查三个地方。
 
 ```cpp
 if (s.s2c_send_buf.empty() &&
@@ -266,7 +266,7 @@ StartCall();
 
 ## 五、窗口耗尽时，Deadline 到了怎么办？
 
-[实验三](code/review_scenarios.cpp#L172-L229)把 Stream 5 的流窗口改成 64 B，截止时间设为 60 ms。服务端写入 4 条消息，每条仍是 40 B，客户端一直不读。
+[实验三](code/review_scenarios.cpp#L172-L231)把 Stream 5 的流窗口改成 64 B，截止时间设为 60 ms。服务端写入 4 条消息，每条仍是 40 B，客户端一直不读。
 
 ```text
                     4 × 40 B = 160 B
@@ -281,7 +281,7 @@ StartCall();
 
 客户端已经放弃等待，可能永远不会再读了。
 
-所以模拟器给异常结束单独留了一条路径。实验休眠约 75 ms 后调用 [checkDeadlines()](code/budgeted_rpc_engine.cpp#L224-L235)，发现已超过 60 ms 的预算。
+所以模拟器给异常结束单独留了一条路径。实验休眠约 75 ms 后调用 [checkDeadlines()](code/budgeted_rpc_engine.cpp#L223-L234)，发现已超过 60 ms 的预算。
 
 ```text
 Stream 5 超时 ----> cancelStream(DEADLINE_EXCEEDED) --+
@@ -289,66 +289,58 @@ Stream 5 超时 ----> cancelStream(DEADLINE_EXCEEDED) --+
 Stream 7 主动取消 -> cancelStream(CANCELLED) ---------+
                                                      |
                                               标记流已关闭
+                                              归还连接窗口额度
                                               清空待发和未读字节
                                               runCleanupOnce()
                                               fireOnDoneOnce()
 ```
 
-Stream 7 连续取消两次，第二次在[入口检查](code/budgeted_rpc_engine.cpp#L237-L258)就返回了。日志中的 `rst_frames=2` 是两条流的累计值，每条流各一次。
+Stream 7 连续取消两次，第二次在[入口检查](code/budgeted_rpc_engine.cpp#L236-L258)就返回了。日志中的 `rst_frames=2` 是两条流的累计值，每条流各一次。
 
 这里的 `cancelStream()` 只是进程内模拟。真实 Reactor 收到取消通知时，在途写操作可能仍然引用消息对象，要等 `OnWriteDone` 归还缓冲区。参见[第四课](../day-025-deadline-cancellation/README.md)。
 
-### 再做一次实验，清完缓冲区，连接窗口恢复了吗？
+### 取消一条慢流，连接窗口应该补回多少？
 
-把刚才的慢读场景放到同一条连接上重复 8 次。为了省去等待，每次写完直接取消。
-
-```cpp
-EndpointConfig cfg;
-cfg.initial_conn_window = 512;
-cfg.initial_stream_window = 64;
-cfg.max_frame_size = 32;
-cfg.max_send_buffer_bytes = 128;
-BudgetedHttp2Endpoint ep(cfg);
-
-for (uint32_t id = 1; id <= 15; id += 2) {
-    ep.openStream(id, std::chrono::milliseconds(60));
-    for (int i = 0; i < 4; ++i) {
-        ep.serverSendMessage(id, std::string(35, 'D'));
-        ep.pumpServerToClient();
-    }
-    ep.cancelStream(id);
-    std::cout << ep.connSendWindow() << ' ';
-}
-
-ep.openStream(17, std::chrono::milliseconds(1000));
-ep.serverSendMessage(17, "ok");
-std::cout << "sent=" << ep.pumpServerToClient();
-```
-
-每次取消后打印连接窗口，最后再看新流能发出多少字节。
+在[回归实验 `cancel-window`](code/review_scenarios.cpp#L293-L324) 中，我们在同一条连接上连续取消 8 条慢流。最后打开 Stream 17，发送一条 `"ok"`。加上消息头，只需要 7 B。
 
 ```text
-448 384 320 256 192 128 64 0 sent=0
+          每次取消后的连接窗口（B）           Stream 17
+修复前    448 384 320 256 192 128  64   0     发出 0 B
+修复后    512 512 512 512 512 512 512 512     发出 7 B，收到 ok
 ```
 
-Stream 17 自己的窗口还有 64 B，`"ok"` 加上消息头只需要 7 B，`pumpServerToClient()` 却发送了 **0 B**。
+回头看那 160 B。只有已经发出的 64 B 扣过连接窗口。取消时，客户端丢弃这 64 B，就可以把额度还给连接。服务端积压的 96 B 从未发出，清空即可。
 
-这是本次复盘发现的一个**模拟器缺陷**。发送时已经从连接窗口扣掉 64 B。取消时，[代码清空了未读缓冲区](code/budgeted_rpc_engine.cpp#L248-L255)，却只检查已消费、尚未通告的字节。客户端一次都没读过，这个计数恰好为 0。
+如果客户端已经读了一部分呢？看[两条流交错读取的例子](code/review_scenarios.cpp#L326-L350)。两条流各发 40 B，更新阈值是 48 B。
 
-原有测试检查了发送缓冲区、清理次数和最终状态。再加一条“取消慢流后，新流仍能发送”的断言，才能发现这类影响同一连接上其他 RPC 的问题。
+| 操作 | Stream 1 未读 | Stream 3 未读 | 连接窗口 |
+|---|---:|---:|---:|
+| 共发出 80 B | 40 B | 40 B | 432 B |
+| 分别读取 32 B 和 16 B | 8 B | 24 B | 480 B |
+| 取消 Stream 1 | 0 B | 24 B | 488 B |
+| 取消 Stream 3 | 0 B | 0 B | 512 B |
+
+注意第二行。两条流各自都没读满 48 B，连接却已经累计读了 `32 + 16 = 48 B`，触发了一次连接窗口更新。取消 Stream 1 时，只能再补回未读的 **8 B**。如果把流计数器里的 32 B 加回去，就重复计算了。
+
+所以 [cancelStream()](code/budgeted_rpc_engine.cpp#L247-L264) 在清空缓冲区之前，先把本流丢弃的未读字节并入连接计数器，再立即归还整条连接上尚未通告的额度，并将连接计数器清零。
+
+```cpp
+conn_s2c_unannounced_ += static_cast<int64_t>(s.s2c_wire_recv_buf.size());
+flushConnectionWindowUpdate();
+```
 
 ------
 
 ## 六、连接断开后，剩下的请求怎么办？
 
-[实验四](code/review_scenarios.cpp#L232-L289)把第六课的提交边界接了进来。
+[实验四](code/review_scenarios.cpp#L233-L291)把第六课的提交边界接了进来。
 
 | 故障位置 | 实验结果 |
 |---|---|
 | `idempotent-query` 在收到初始响应头前失败 | 新建一条流，第 2 次得到 `query-ok` |
 | `debit-account` 在收到初始响应头后失败 | 只尝试 1 次，返回 `UNAVAILABLE` |
 
-[RetryBidiClient](code/budgeted_rpc_engine.cpp#L326-L349) 只演示这条判断。实验每次尝试都创建新端点，真实 gRPC 的多次尝试仍要共用原来的 Deadline。
+[RetryBidiClient](code/budgeted_rpc_engine.cpp#L331-L355) 只演示这条判断。实验每次尝试都创建新端点，真实 gRPC 的多次尝试仍要共用原来的 Deadline。
 
 现在可以回答上一课的问题了。双向流发了 100 个请求，已收到 80 个响应，剩下的 20 个能自动补发吗？
 
@@ -382,14 +374,15 @@ cmake --build build --parallel
 ./build/day028_streaming_rpc_lab all
 ```
 
-仓库中的 C++20 模拟器在进程内完成成帧和解帧，重点模拟服务端到客户端的流控，无需安装 gRPC。上面的真实 Hold 对照和连续取消实验是额外验证。
+仓库中的 C++20 模拟器在进程内完成成帧和解帧，重点模拟服务端到客户端的流控，无需安装 gRPC。上面的真实 Hold 对照是额外验证。
 
 | 单独运行的参数 | 建议打断点的位置 |
 |---|---|
-| `half-close-healthy` | [clientPopMessage](code/budgeted_rpc_engine.cpp#L219-L221)，看第 6 条消息何时触发完成回调 |
+| `half-close-healthy` | [clientPopMessage](code/budgeted_rpc_engine.cpp#L218-L220)，看第 6 条消息何时触发完成回调 |
 | `slow-reader-isolation` | [serverSendMessage](code/budgeted_rpc_engine.cpp#L115-L121)，看第 6 次写入为什么被拒绝 |
-| `deadline-and-cancel` | [cancelStream](code/budgeted_rpc_engine.cpp#L237-L258)，对比取消前后的缓冲区和连接窗口 |
-| `retry-commit` | [RetryBidiClient::execute](code/budgeted_rpc_engine.cpp#L326-L349)，看第二次尝试有没有开始 |
+| `deadline-and-cancel` | [cancelStream](code/budgeted_rpc_engine.cpp#L236-L258)，对比取消前后的缓冲区和连接窗口 |
+| `retry-commit` | [RetryBidiClient::execute](code/budgeted_rpc_engine.cpp#L331-L355)，看第二次尝试有没有开始 |
+| `cancel-window` | [flushConnectionWindowUpdate](code/budgeted_rpc_engine.cpp#L260-L264)，检查取消慢流后新流能否正常收发 |
 
 ------
 

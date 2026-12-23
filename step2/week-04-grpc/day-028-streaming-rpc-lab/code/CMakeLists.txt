@@ -28,3 +28,4 @@ add_test(NAME day028_framed_half_close_healthy_flow COMMAND day028_streaming_rpc
 add_test(NAME day028_slow_reader_isolation_and_flow_control COMMAND day028_streaming_rpc_lab slow-reader-isolation)
 add_test(NAME day028_deadline_and_cancel_under_backpressure COMMAND day028_streaming_rpc_lab deadline-and-cancel)
 add_test(NAME day028_retry_commit_boundary_integration COMMAND day028_streaming_rpc_lab retry-commit)
+add_test(NAME day028_cancel_window_recovery COMMAND day028_streaming_rpc_lab cancel-window)

@@ -19,6 +19,9 @@ int main(int argc, char* argv[])
         if (mode == "retry-commit") {
             return runRetryCommitIntegrationScenario();
         }
+        if (mode == "cancel-window") {
+            return runCancelWindowRecoveryScenario();
+        }
         if (mode == "all") {
             return runAllScenarios();
         }
@@ -28,6 +31,6 @@ int main(int argc, char* argv[])
     }
 
     std::cerr << "Usage: " << argv[0]
-              << " [half-close-healthy|slow-reader-isolation|deadline-and-cancel|retry-commit|all]\n";
+              << " [half-close-healthy|slow-reader-isolation|deadline-and-cancel|retry-commit|cancel-window|all]\n";
     return 1;
 }

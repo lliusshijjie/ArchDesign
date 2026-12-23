@@ -201,8 +201,7 @@ size_t BudgetedHttp2Endpoint::clientConsumeWire(uint32_t stream_id, size_t max_w
             ++s.window_updates_sent;
         }
         if (conn_s2c_unannounced_ >= cfg_.window_announce_threshold) {
-            conn_s2c_window_ += conn_s2c_unannounced_;
-            conn_s2c_unannounced_ = 0;
+            flushConnectionWindowUpdate();
         }
     }
     tryCompleteClientAfterDrain(s);
@@ -245,17 +244,23 @@ bool BudgetedHttp2Endpoint::cancelStream(uint32_t stream_id, LabStatusCode reaso
     s.server_finished = true;
     s.state = LabStreamState::kClosed;
     s.final_status = reason;
-    // 立即释放滞留发送缓冲与未读字节，并补回其尚未通告的窗口配额，防止慢流被杀后拖垮连接。
+    // 未读字节已经扣过连接窗口，丢弃时和连接上已读未通告的字节一起归还。
+    // 流与连接独立累计，流级计数可能已在其他流触发的连接更新中归还。
+    conn_s2c_unannounced_ += static_cast<int64_t>(s.s2c_wire_recv_buf.size());
+    flushConnectionWindowUpdate();
+    s.s2c_recv_unannounced = 0;
     s.s2c_send_buf.clear();
     s.s2c_wire_recv_buf.clear();
-    if (s.s2c_recv_unannounced > 0) {
-        conn_s2c_window_ += s.s2c_recv_unannounced;
-        s.s2c_recv_unannounced = 0;
-    }
     ++rst_frames_sent_;
     runCleanupOnce(s);
     fireOnDoneOnce(s);
     return true;
+}
+
+void BudgetedHttp2Endpoint::flushConnectionWindowUpdate()
+{
+    conn_s2c_window_ += conn_s2c_unannounced_;
+    conn_s2c_unannounced_ = 0;
 }
 
 void BudgetedHttp2Endpoint::runCleanupOnce(Stream& s)
