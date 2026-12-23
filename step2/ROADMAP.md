@@ -60,8 +60,8 @@
 | 24 | [半关闭与最终状态](week-04-grpc/day-024-half-close-and-status/README.md) | `half-close-and-status` | 客户端停止写入后仍读取响应，并检查最终状态 | ✅ |
 | 25 | [Deadline 与取消传播](week-04-grpc/day-025-deadline-cancellation/README.md) | `deadline-cancellation` | 注入慢下游，观察时间预算和清理发生的时点 | ✅ |
 | 26 | [HTTP/2 流量控制](week-04-grpc/day-026-stream-flow-control/README.md) | `stream-flow-control` | 放慢读端，观察写入进度及缓冲限制 | ✅ |
-| 27 | [重试与请求提交边界](week-04-grpc/day-027-retry-commit-boundary/code) | `retry-commit-boundary` | 对照收到响应头前后失败时的重试行为 | ✅ |
-| 28 | [**周复盘**：有预算的双向 RPC](week-04-grpc/day-028-streaming-rpc-lab/code) | `streaming-rpc-lab` | 组合半关闭、流控和 deadline，注入取消与慢读 | ✅ |
+| 27 | [重试与请求提交边界](week-04-grpc/day-027-retry-commit-boundary/README.md) | `retry-commit-boundary` | 对照收到响应头前后失败时的重试行为 | ✅ |
+| 28 | [**周复盘**：有预算的双向 RPC](week-04-grpc/day-028-streaming-rpc-lab/README.md) | `streaming-rpc-lab` | 组合半关闭、流控和 deadline，注入取消与慢读 | ✅ |
 
 ## W5 · RabbitMQ
 
