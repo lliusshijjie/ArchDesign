@@ -1,6 +1,6 @@
 # gRPC 第七课 · 有预算的双向 RPC
 
-对应周复盘实验 [Day 28 · Streaming RPC Lab](code/)
+对应周复盘实验 [Day 28 · Streaming RPC Lab](code/) · [双向 RPC 完整生命周期图](#本周总结)
 
 今天我们从一次双向调用的日志开始。为了方便阅读，只保留几个关键事件。
 
@@ -387,6 +387,182 @@ cmake --build build --parallel
 ------
 
 ## 本周总结
+
+在同一条双向流上，客户端发出 3 条请求，收到 6 条响应。`OnWriteDone`、`OnReadDone` 和 `OnDone` 分别会执行几次？
+
+### 1. 从 StartCall 到 OnDone
+
+沿用实验一的收发顺序，假设两端都使用 C++ Callback API。客户端由外部线程发起写操作，服务端读完全部请求后再回复。下面是一种可能的回调顺序。
+
+```text
+ClientBidiReactor                 HTTP/2                  ServerBidiReactor
+                        |          1. 启动调用          |
+ctx.set_deadline(...)   |                               |
+绑定 Reactor，AddHold() |                               |
+StartRead()             |                               |
+StartCall()             |--- HEADERS / grpc-timeout --->|  StartRead()
+                        |                               |
+                        |       2. 写入 3 条请求        |
+StartWrite()            |---------- order-1 ----------->|  OnReadDone(true)
+OnWriteDone(true)       |                               |  StartRead()
+StartWrite()            |---------- order-2 ----------->|  OnReadDone(true)
+OnWriteDone(true)       |                               |  StartRead()
+StartWrite()            |---------- order-3 ----------->|  OnReadDone(true)
+OnWriteDone(true)       |                               |  StartRead()
+                        |                               |
+                        |        3. 客户端半关闭        |
+StartWritesDone()       |--------- END_STREAM --------->|  OnReadDone(false)
+OnWritesDoneDone(true)  |                               |
+RemoveHold()            |                               |
+                        |                               |
+                        |       4. 读回 6 条响应        |
+提交当前尝试            |<------ Initial Metadata ------|  StartWrite()
+OnReadDone(true)        |<------- order-1:ack-a --------|
+StartRead()             |                               |  OnWriteDone(true)
+OnReadDone(true)        |<------- order-1:ack-b --------|  StartWrite()
+StartRead()             |                               |  OnWriteDone(true)
+OnReadDone(true)        |<------- order-2:ack-a --------|  StartWrite()
+StartRead()             |                               |  OnWriteDone(true)
+                        |--- WINDOW_UPDATE（按需） ---->|
+OnReadDone(true)        |<------- order-2:ack-b --------|  StartWrite()
+StartRead()             |                               |  OnWriteDone(true)
+OnReadDone(true)        |<------- order-3:ack-a --------|  StartWrite()
+StartRead()             |                               |  OnWriteDone(true)
+OnReadDone(true)        |<------- order-3:ack-b --------|  StartWrite()
+StartRead()             |                               |  OnWriteDone(true)
+                        |                               |
+                        |          5. 结束调用          |
+                        |<- grpc-status=0, END_STREAM --|  Finish(OK)
+OnReadDone(false)       |                               |
+OnDone(OK)              |                               |  OnDone()
+```
+
+服务端调用 `Finish(OK)`，最终状态随 Trailers 发回。现在数一数左边的客户端回调。
+
+- **3 次 `OnWriteDone(true)`**。每次写完成后才能复用这条消息的缓冲区。半关闭有单独的 `OnWritesDoneDone` 回调。
+- **7 次 `OnReadDone`**。前 6 次拿到消息，第 6 条取完还要再读一次，最后一次才得到 `false`。
+- **1 次 `OnDone(OK)`**。最终状态由它交给客户端。两端各自完成清理，谁先收到 `OnDone` 没有固定顺序。
+
+图里客户端一开始就挂出了 `StartRead()`。即使服务端在收到 `order-1` 后立即回复，客户端也能一边读响应，一边继续发 `order-2`。同一时刻可以有一个读和一个写在途。`StartWritesDone()` 只关闭客户端的写方向，已经挂出的读仍然有效。
+
+### 2. 图里的一条箭头，到了网络上是什么样？
+
+以 `order-1:ack-a` 为例，跟着服务端的一次写操作走到客户端的读回调。
+
+```text
+Server  StartWrite(&reply)
+              |
+        Protobuf 序列化
+              |
+        加上 5 B 的 gRPC 消息头，进入发送缓冲区
+              |
+              v
+        计算本帧能发送的字节数 <----------------------+
+              |                                       |
+              |  min(待发字节, 单帧上限,              |
+              |      流窗口, 连接窗口)                |
+              |                                       |
+              +-- 窗口耗尽，等待 WINDOW_UPDATE -------+
+              |
+              v
+        发送 DATA 帧，同时扣减两级窗口
+              |
+        TCP 连接传输
+              |
+              v
+Client  解析 HTTP/2 帧，按 Stream ID 分发 DATA 载荷
+              |
+        按消息头中的长度拼出完整消息
+              |
+        Protobuf 反序列化
+              |
+        OnReadDone(true) --> 业务层处理响应
+```
+
+时序图中的一条消息可以跨多个 DATA 帧，一个 DATA 帧也可以包含多条消息的字节。实验一直接用字符串做消息体，省去了图中的 Protobuf 序列化和反序列化。
+
+图里的 `WINDOW_UPDATE` 按需发送，和业务回调没有一一对应关系。实验一的 6 条响应合计 108 B，初始流窗口有 160 B，所以这次服务端能一口气发完，途中无需等待窗口更新。
+
+### 3. 如果中途发生异常呢？
+
+```text
+一次 RPC，共用一个 Deadline
+    |
+    +-- 本地截止时间到 --------> DEADLINE_EXCEEDED
+    |
+    +-- TryCancel() 生效 ------> CANCELLED
+    |
+    +-- 某次尝试返回 UNAVAILABLE
+             |
+             +-- 已收到初始响应头，或重试缓存超限
+             |       |
+             |       +-- 当前尝试已提交，返回错误
+             |
+             +-- 尚未提交
+                     |
+                     +-- 策略、次数、节流或服务端限制 ----> 停止重试
+                     |
+                     +-- 允许重试，按退避或服务端指示等待
+                              |
+                              +-- 仍有时间 ----> 新建 Stream，从头重放
+                              +-- 预算耗尽 ----> DEADLINE_EXCEEDED
+```
+
+回到上面的时序图。假设刚收到 `order-1:ack-a` 就断线，gRPC 能换条流继续收剩下的 5 条吗？
+
+**不能。** 客户端收到初始响应头时就已经提交了这次尝试。即使在提交前满足重试条件，框架重放的也是已缓存的请求历史。业务层要从中断位置继续，需要自己记录进度并处理重复请求。
+
+### 4. 取消之后，谁负责释放对象？
+
+服务端收到 `OnCancel()` 时，先通知业务线程停止工作。已经发起的读写仍会有完成回调。若还有普通写在途，要等 `OnWriteDone` 归还消息缓冲区，再调用 `Finish()`。整个调用只允许提交一次 `Finish()`。
+
+无论正常结束、超时还是取消，客户端都要等下面三个条件满足，才能执行 `OnDone`。
+
+```text
+    最终状态就绪       在途操作和回调结束       外部 Hold 全部归还
+          |                    |                       |
+          +--------------------+-----------------------+
+                               |
+                        OnDone(status)
+                           只执行一次
+                               |
+                 完成剩余业务回调，释放资源
+```
+
+图中有外部线程负责发送，所以客户端在 `StartCall()` 前调用 `AddHold()`，外部线程确定不再发起操作时调用 `RemoveHold()`。开头那次实验特意推迟了 `RemoveHold()`，所以第 7 次读回调已经结束，`OnDone` 还在等。
+
+### 5. 回看前六课
+
+| 课程 | 沿着这次调用看什么 |
+|---|---|
+| [第一课 · 消息成帧](../day-022-proto-and-framing/README.md) | 收到半条响应时，怎样知道还差多少字节 |
+| [第二课 · 异步 Reactor](../day-023-bidi-reactor/README.md) | 哪个回调归还消息缓冲区，哪个回调允许释放 Reactor |
+| [第三课 · 半关闭与最终状态](../day-024-half-close-and-status/README.md) | 为什么客户端写完了，还能收到 6 条响应 |
+| [第四课 · Deadline 与取消](../day-025-deadline-cancellation/README.md) | 调用方放弃等待时，服务端怎样停下正在执行的工作 |
+| [第五课 · HTTP/2 流量控制](../day-026-stream-flow-control/README.md) | 写不动时，应该检查哪两个窗口 |
+| [第六课 · 重试与提交边界](../day-027-retry-commit-boundary/README.md) | 在哪一步之前，框架还有机会换条流重试 |
+
+最后，把这次调用放回整条连接里。假设两个 RPC 都只尝试了一次。
+
+```text
+                      一条 TCP 连接
+                            |
+            +---------------+---------------+
+            |                               |
+      Stream 1 · 订单会话              Stream 3 · 策略查询
+            |                               |
+     +------+------+                    仍在通信
+     |             |
+  3 条请求      6 条响应
+     |             |
+     +------+------+
+            |
+       OnDone(OK)
+```
+
+**一条消息写完、一次 RPC 结束、整条连接关闭，是三个不同的时点。** Stream 1 的客户端已经收到 `OnDone(OK)`，Stream 3 仍然可以沿用这条连接收发数据。
+
+### 排查双向流停顿
 
 以后排查一条双向流，可以先问一句，**现在到底在等谁？**
 
